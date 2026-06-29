@@ -136,3 +136,29 @@ def normalize_symbol(raw: str) -> str:
 def is_yahoo_safe(symbol: str) -> bool:
     """True when ``symbol`` only contains characters Yahoo symbols use."""
     return bool(symbol) and _YAHOO_SAFE.fullmatch(symbol) is not None
+
+
+def cn_code_to_yahoo(code: str) -> str:
+    """Convert a bare 6-digit A-share code to Yahoo Finance format (``.SS`` / ``.SZ``).
+
+    akshare returns bare numeric codes (e.g. ``"688256"``); yfinance requires the
+    exchange suffix.  Mapping::
+
+        60xxxx, 603xxx, 605xxx, 688xxx, 68xxxx → .SS (Shanghai)
+        00xxxx, 002xxx, 003xxx, 30xxxx        → .SZ (Shenzhen)
+
+    Codes that already contain a dot (e.g. ``"000001.SZ"``) are returned unchanged.
+    """
+    if not isinstance(code, str) or not code.strip():
+        return code
+    code = code.strip()
+    # Already has a suffix (dot present)
+    if "." in code:
+        return code.upper()
+    # Six-digit numeric code: apply prefix-based mapping
+    if code.isdigit() and len(code) == 6:
+        if code.startswith(("60", "603", "605", "688", "68")):
+            return f"{code}.SS"
+        if code.startswith(("00", "002", "003", "30")):
+            return f"{code}.SZ"
+    return code.upper()

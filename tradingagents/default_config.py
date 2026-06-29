@@ -108,6 +108,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
         "news_data": "yfinance",             # Options: alpha_vantage, yfinance
         "macro_data": "fred",                # Options: fred (needs FRED_API_KEY)
         "prediction_markets": "polymarket",  # Options: polymarket (keyless)
+        "sector_data": "yfinance",           # Options: yfinance, akshare (auto-routed by region)
     },
     # Tool-level configuration (takes precedence over category-level)
     "tool_vendors": {
@@ -119,6 +120,18 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # based on the ticker's exchange suffix. SPY remains the US default
     # so the reflection label keeps reading "Alpha vs SPY" for US tickers
     # while non-US tickers get their regional index automatically.
+    # Sector scan defaults (used by TradingAgentsGraph.sector_scan() and the
+    # CLI ``sector-scan`` command). Region-aware: CN → akshare, US → yfinance.
+    "sector_scan_top_n": 5,
+    "sector_scan_concurrency": 1,
+    "sector_scan_default_region": "US",
+    "sector_scan_default_classification": "industry",
+    "sector_data_vendors": {
+        "CN": "akshare",
+        "US": "yfinance",
+    },
+    # Data vendor for sector_data tool category (Phase B: registered in VENDOR_METHODS).
+    # "data_vendors" entry below will be extended with "sector_data": "yfinance".
     "benchmark_ticker": None,
     "benchmark_map": {
         ".NS":  "^NSEI",       # NSE India (Nifty 50)

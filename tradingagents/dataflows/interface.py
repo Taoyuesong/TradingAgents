@@ -17,8 +17,19 @@ from .errors import (
     VendorNotConfiguredError,
     VendorRateLimitError,
 )
+from .akshare_sector import (
+    get_board_components_akshare,
+    get_board_fund_flow_akshare,
+    get_board_index_trend_akshare,
+    get_board_list_akshare,
+)
 from .fred import get_macro_data as get_fred_macro_data
 from .polymarket import get_prediction_markets as get_polymarket_prediction_markets
+from .yfinance_sector import (
+    get_board_components_yfinance,
+    get_board_index_trend_yfinance,
+    get_board_list_yfinance,
+)
 from .y_finance import (
     get_balance_sheet as get_yfinance_balance_sheet,
     get_cashflow as get_yfinance_cashflow,
@@ -74,7 +85,16 @@ TOOLS_CATEGORIES = {
         "tools": [
             "get_prediction_markets",
         ]
-    }
+    },
+    "sector_data": {
+        "description": "Sector / industry / concept board data (CN via akshare, US via yfinance)",
+        "tools": [
+            "get_board_components",
+            "get_board_list",
+            "get_board_index_trend",
+            "get_board_fund_flow",
+        ]
+    },
 }
 
 VENDOR_LIST = [
@@ -82,6 +102,7 @@ VENDOR_LIST = [
     "fred",
     "polymarket",
     "alpha_vantage",
+    "akshare",
 ]
 
 # Mapping of methods to their vendor-specific implementations
@@ -134,6 +155,22 @@ VENDOR_METHODS = {
     "get_prediction_markets": {
         "polymarket": get_polymarket_prediction_markets,
     },
+    # sector_data
+    "get_board_components": {
+        "akshare": get_board_components_akshare,
+        "yfinance": get_board_components_yfinance,
+    },
+    "get_board_list": {
+        "akshare": get_board_list_akshare,
+        "yfinance": get_board_list_yfinance,
+    },
+    "get_board_index_trend": {
+        "akshare": get_board_index_trend_akshare,
+        "yfinance": get_board_index_trend_yfinance,
+    },
+    "get_board_fund_flow": {
+        "akshare": get_board_fund_flow_akshare,
+    },
 }
 
 def get_category_for_method(method: str) -> str:
@@ -158,10 +195,27 @@ def get_vendor(category: str, method: str = None) -> str:
     # Fall back to category-level configuration
     return config.get("data_vendors", {}).get(category, "default")
 
-def route_to_vendor(method: str, *args, **kwargs):
-    """Route method calls to appropriate vendor implementation with fallback support."""
+def get_sector_vendor_for_region(region: str) -> str:
+    """Return the configured vendor name for sector data in the given region.
+
+    CN → akshare (Eastmoney board data), US → yfinance (GICS sectors).
+    """
+    return get_config().get("sector_data_vendors", {}).get(region, "yfinance")
+
+
+def route_to_vendor(method: str, *args, vendor_override: str | None = None, **kwargs):
+    """Route method calls to appropriate vendor implementation with fallback support.
+
+    When ``vendor_override`` is set, it replaces the configured vendor chain
+    for this single call.  Used by sector tools so the region auto-selects
+    the correct vendor without requiring per-call config changes.
+    """
     category = get_category_for_method(method)
-    vendor_config = get_vendor(category, method)
+
+    if vendor_override:
+        vendor_config = vendor_override
+    else:
+        vendor_config = get_vendor(category, method)
     primary_vendors = [v.strip() for v in vendor_config.split(',')]
 
     if method not in VENDOR_METHODS:

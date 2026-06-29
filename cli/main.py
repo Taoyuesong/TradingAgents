@@ -1334,5 +1334,167 @@ def analyze(
     run_analysis(checkpoint=checkpoint)
 
 
+@app.command()
+def sector_scan(
+    board: str = typer.Argument(
+        ..., help="板块名称，如 '半导体'、'ChatGPT概念'、'technology'"
+    ),
+    region: str = typer.Option(
+        "CN", "--region", "-r", help="市场区域: CN (A股) / US (美股)"
+    ),
+    classification: str = typer.Option(
+        "industry", "--classification", "-c",
+        help="分类体系: industry (行业板块) / concept (概念板块)",
+    ),
+    trade_date: str = typer.Option(
+        None, "--date", "-d", help="交易日期 (YYYY-MM-DD)，默认今天"
+    ),
+    top: int = typer.Option(
+        5, "--top", "-n", help="深度分析的股票数量"
+    ),
+    deep: bool = typer.Option(
+        False, "--deep", help="是否对候选股逐个执行深度多智能体分析 (Phase 3-4)"
+    ),
+    output: str = typer.Option(
+        None, "--output", "-o", help="报告输出路径"
+    ),
+):
+    """板块深度扫描：全景分析 → 智能选股 → [深度分析] → 横向对比。
+
+    示例:
+        tradingagents sector-scan "半导体"                    # CN 行业板块
+        tradingagents sector-scan "ChatGPT概念" -c concept    # CN 概念板块
+        tradingagents sector-scan technology -r US            # 美股 GICS 行业
+        tradingagents sector-scan "半导体" --deep -n 3        # 含个股深度分析
+    """
+    from tradingagents.default_config import DEFAULT_CONFIG as CFG
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+    if not trade_date:
+        trade_date = datetime.datetime.now().strftime("%Y-%m-%d")
+
+    config = CFG.copy()
+    config["sector_scan_top_n"] = top
+    config["sector_scan_default_region"] = region
+    config["sector_scan_default_classification"] = classification
+
+    region_label = {"CN": "A股", "US": "美股"}.get(region, region)
+    cls_label = {"industry": "行业板块", "concept": "概念板块"}.get(
+        classification, classification
+    )
+    console.print()
+    console.print(
+        Panel(
+            f"[bold]板块扫描[/bold]\n"
+            f"  板块: [cyan]{board}[/cyan]\n"
+            f"  区域: [cyan]{region_label}[/cyan]\n"
+            f"  类型: [cyan]{cls_label}[/cyan]\n"
+            f"  日期: [cyan]{trade_date}[/cyan]\n"
+            f"  深度分析: [cyan]{'是' if deep else '否'}[/cyan]\n"
+            f"  候选数: [cyan]{top}[/cyan]",
+            title="Sector Deep Scan",
+            border_style="green",
+            padding=(1, 2),
+        )
+    )
+    console.print()
+
+    # Ensure the provider API key is present before hitting the network
+    provider = config["llm_provider"]
+    ensure_api_key(provider)
+
+    graph = TradingAgentsGraph(
+        selected_analysts=("market", "fundamentals"),
+        debug=False,
+        config=config,
+    )
+
+    with console.status(
+        f"[bold green]Scanning {board} ({region_label})...[/bold green]"
+    ) as status:
+        status.update("[bold green]Phase 1: Fetching board data...[/bold green]")
+        result = graph.sector_scan(
+            board_name=board,
+            trade_date=trade_date,
+            region=region,
+            classification=classification,
+            top_n=top,
+            run_deep=deep,
+        )
+
+    # ── Display results ──────────────────────────────────────────────
+    console.print()
+    console.print(Rule("Sector Overview Report", style="bold green"))
+    overview = result.get("sector_overview_report", "")
+    if overview:
+        console.print(Markdown(overview[:3000]))
+        if len(overview) > 3000:
+            console.print(f"[dim]... ({len(overview)} chars total)[/dim]")
+
+    screening = result.get("screening_report", "")
+    if screening:
+        console.print()
+        console.print(Rule("Screening Results", style="bold yellow"))
+        console.print(Markdown(screening[:2000]))
+
+    shortlist = result.get("shortlist", [])
+    shortlist_names = result.get("shortlist_names", [])
+    if shortlist:
+        console.print()
+        table = Table(title="候选股短名单", box=box.SIMPLE_HEAD)
+        table.add_column("#", justify="right")
+        table.add_column("Ticker")
+        table.add_column("Name")
+        for i, (ticker, name) in enumerate(
+            zip(shortlist, shortlist_names), start=1
+        ):
+            table.add_row(str(i), ticker, name)
+        console.print(table)
+
+    if deep:
+        per_stock = result.get("per_stock_results", [])
+        if per_stock:
+            console.print()
+            console.print(Rule("Per-Stock Deep Analysis", style="bold cyan"))
+            for s in per_stock:
+                console.print(
+                    Panel(
+                        Markdown(s.get("thesis", "")[:600]),
+                        title=f"{s['ticker']} ({s.get('name', '')}) — {s.get('rating', 'n/a')}",
+                        border_style="blue",
+                    )
+                )
+
+        comparison = result.get("comparison_report", "")
+        if comparison:
+            console.print()
+            console.print(Rule("Cross-Comparison & Ranking", style="bold magenta"))
+            console.print(Markdown(comparison[:3000]))
+
+    # ── Save to file ────────────────────────────────────────────────
+    if output:
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sections = [
+            f"# Sector Scan Report: {board}",
+            f"Date: {trade_date} | Region: {region_label} | Type: {cls_label}",
+            "",
+            f"## Sector Overview\n\n{overview}",
+            f"## Screening Report\n\n{screening}",
+        ]
+        if deep and result.get("per_stock_results"):
+            sections.append("## Per-Stock Deep Analysis\n")
+            for s in result["per_stock_results"]:
+                sections.append(
+                    f"### {s['ticker']} ({s.get('name', '')}) — {s.get('rating', 'n/a')}\n\n"
+                    f"{s.get('thesis', '')}\n"
+                )
+            comp = result.get("comparison_report", "")
+            sections.append(f"## Cross-Comparison & Ranking\n\n{comp}")
+
+        out_path.write_text("\n\n".join(sections), encoding="utf-8")
+        console.print(f"\n[green]✓ Report saved to:[/green] {out_path.resolve()}")
+
+
 if __name__ == "__main__":
     app()

@@ -316,3 +316,140 @@ def render_sentiment_report(report: SentimentReport) -> str:
         "",
         report.narrative,
     ])
+
+
+# ---------------------------------------------------------------------------
+# Sector Scan
+# ---------------------------------------------------------------------------
+
+
+class BoardClassification(str, Enum):
+    """Classification system for sector/board scanning."""
+
+    INDUSTRY = "industry"       # 行业板块 (Eastmoney ~90 or GICS 11)
+    CONCEPT = "concept"         # 概念板块 (Eastmoney ~400, CN only)
+    SW = "sw"                   # 申万行业分类 (v2)
+
+
+class ScreeningResult(BaseModel):
+    """Structured output from the Sector Overview / Screening phase.
+
+    The shortlist is anchored to real ticker symbols returned by the board
+    data tools, so the agent cannot hallucinate non-existent codes.
+    """
+
+    board_name: str = Field(
+        description="Canonical board name, e.g. '半导体' or 'technology'",
+    )
+    board_type: BoardClassification = Field(
+        description="Classification system used",
+    )
+    shortlist: list[str] = Field(
+        description=(
+            "Selected ticker symbols (3-5), in priority order. "
+            "CN symbols include exchange suffix, e.g. '688256.SS'."
+        ),
+    )
+    shortlist_names: list[str] = Field(
+        description="Company names corresponding to each shortlist entry",
+    )
+    screening_rationale: str = Field(
+        description="Concise reasoning for each pick (2-3 sentences), "
+                    "anchoring criteria: valuation, growth momentum, "
+                    "market position, catalyst, or financial quality.",
+    )
+    sector_outlook: str = Field(
+        description="One paragraph macro view on this sector's near-term "
+                    "prospects and key risks.",
+    )
+
+
+def render_screening_result(result: ScreeningResult) -> str:
+    """Render a ScreeningResult to markdown for storage and downstream agents."""
+    lines = [
+        f"## Sector Screening: {result.board_name}",
+        f"",
+        f"**Sector Outlook**: {result.sector_outlook}",
+        f"",
+        f"### Shortlist ({len(result.shortlist)} stocks)",
+        f"",
+        f"**Screening Rationale**: {result.screening_rationale}",
+        f"",
+        f"| # | Ticker | Name |",
+        f"|---|--------|------|",
+    ]
+    for i, (ticker, name) in enumerate(
+        zip(result.shortlist, result.shortlist_names), start=1
+    ):
+        lines.append(f"| {i} | {ticker} | {name} |")
+    return "\n".join(lines)
+
+
+class StockComparisonEntry(BaseModel):
+    """A single stock in the cross-comparison ranking."""
+
+    ticker: str = Field(description="Ticker symbol with exchange suffix")
+    name: str = Field(description="Company display name")
+    rating: PortfolioRating = Field(
+        description="Rating from individual deep analysis"
+    )
+    thesis_summary: str = Field(
+        description="One-line investment thesis distilled from "
+                    "the full analysis report."
+    )
+
+
+class SectorComparisonReport(BaseModel):
+    """Structured output from the Comparison Agent (Phase 4)."""
+
+    ranking: list[StockComparisonEntry] = Field(
+        description="Ranked list from most to least attractive",
+    )
+    comparison_table_md: str = Field(
+        description=(
+            "A Markdown comparison table contrasting the shortlisted stocks "
+            "across key dimensions: valuation, growth, momentum, risk, "
+            "and analyst consensus."
+        ),
+    )
+    top_pick_rationale: str = Field(
+        description=(
+            "Detailed explanation of why the #1 ranked stock beats the "
+            "runner-up. Must cite specific evidence from the analysis reports."
+        ),
+    )
+    sector_allocation: str = Field(
+        description=(
+            "Recommended sector-level position sizing: overweigh / equal-weight "
+            "/ underweigh, with rationale and suggested portfolio percentage."
+        ),
+    )
+
+
+def render_comparison_report(report: SectorComparisonReport) -> str:
+    """Render a SectorComparisonReport to markdown."""
+    lines = [
+        f"## Sector Comparison & Ranking",
+        f"",
+        f"### Ranking",
+        f"",
+    ]
+    for i, entry in enumerate(report.ranking, start=1):
+        lines.append(f"{i}. **{entry.ticker}** ({entry.name}): "
+                     f"{entry.rating.value} — {entry.thesis_summary}")
+
+    lines.extend([
+        f"",
+        f"### Why #1 Beats #2",
+        f"",
+        report.top_pick_rationale,
+        f"",
+        f"### Comparison Table",
+        f"",
+        report.comparison_table_md,
+        f"",
+        f"### Sector Allocation",
+        f"",
+        report.sector_allocation,
+    ])
+    return "\n".join(lines)

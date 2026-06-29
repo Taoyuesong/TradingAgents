@@ -14,6 +14,10 @@ from langgraph.prebuilt import ToolNode
 from tradingagents.agents.utils.agent_utils import (
     build_instrument_context,
     get_balance_sheet,
+    get_board_components,
+    get_board_fund_flow,
+    get_board_index_trend,
+    get_board_list,
     get_cashflow,
     get_fundamentals,
     get_global_news,
@@ -27,6 +31,7 @@ from tradingagents.agents.utils.agent_utils import (
     get_verified_market_snapshot,
     resolve_instrument_identity,
 )
+from tradingagents.agents.utils.rating import parse_rating
 from tradingagents.agents.utils.memory import TradingMemoryLog
 from tradingagents.dataflows.config import set_config
 from tradingagents.dataflows.utils import safe_ticker_component
@@ -37,6 +42,7 @@ from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, t
 from .conditional_logic import ConditionalLogic
 from .propagation import Propagator
 from .reflection import Reflector
+from .sector_graph import SectorGraphSetup
 from .setup import GraphSetup
 from .signal_processing import SignalProcessor
 
@@ -124,10 +130,20 @@ class TradingAgentsGraph:
         self.ticker = None
         self.log_states_dict = {}  # date to full state dict
 
-        # Set up the graph: keep the workflow for recompilation with a checkpointer.
+        # Set up the main single-stock analysis graph
         self.workflow = self.graph_setup.setup_graph(selected_analysts)
         self.graph = self.workflow.compile()
         self._checkpointer_ctx = None
+
+        # Set up the sector scanning graph (lightweight, no debate nodes)
+        self.sector_graph_setup = SectorGraphSetup(
+            self.quick_thinking_llm,
+            self.deep_thinking_llm,
+            self.tool_nodes["sector"],
+            self.conditional_logic,
+        )
+        self.sector_workflow = self.sector_graph_setup.setup_graph()
+        self.sector_graph = self.sector_workflow.compile()
 
     def _get_provider_kwargs(self) -> dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
@@ -196,6 +212,14 @@ class TradingAgentsGraph:
                     get_balance_sheet,
                     get_cashflow,
                     get_income_statement,
+                ]
+            ),
+            "sector": ToolNode(
+                [
+                    get_board_components,
+                    get_board_list,
+                    get_board_index_trend,
+                    get_board_fund_flow,
                 ]
             ),
         }
@@ -415,6 +439,183 @@ class TradingAgentsGraph:
             )
 
         return final_state, self.process_signal(final_state["final_trade_decision"])
+
+    def _extract_shortlist(
+        self, screening_report: str, board_name: str, region: str,
+        classification: str,
+    ) -> tuple[list[str], list[str], str]:
+        """Post-process the free-text screening report into structured data.
+
+        Uses ``ScreeningResult`` structured output to extract ticker
+        codes, company names, rationale, and sector outlook.  Falls
+        back to a best-effort parse when structured output is
+        unavailable.
+        """
+        from tradingagents.agents.schemas import (
+            BoardClassification,
+            ScreeningResult,
+            render_screening_result,
+        )
+        from tradingagents.agents.utils.structured import (
+            bind_structured,
+            invoke_structured_or_freetext,
+        )
+
+        cf = BoardClassification(classification)
+        prompt = (
+            f"You just wrote this screening report for the '{board_name}' sector "
+            f"(region: {region}, classification: {classification}).\n\n"
+            f"=== SCREENING REPORT ===\n{screening_report}\n=== END ===\n\n"
+            "Extract the structured information: the shortlisted ticker symbols "
+            "(with exchange suffix), their company names, the screening rationale, "
+            "and the sector outlook. Every ticker must appear in the report above."
+        )
+        structured_llm = bind_structured(
+            self.quick_thinking_llm, ScreeningResult, "Screening Agent"
+        )
+        rendered = invoke_structured_or_freetext(
+            structured_llm,
+            self.quick_thinking_llm,
+            prompt,
+            render_screening_result,
+            "Screening Agent",
+        )
+        # Try to get the structured result — the render function produces
+        # markdown, but we need the Pydantic list.  We optimistically
+        # re-invoke the structured LLM and catch the Pydantic instance.
+        if structured_llm is not None:
+            try:
+                result: ScreeningResult = structured_llm.invoke(prompt)
+                return (
+                    result.shortlist,
+                    result.shortlist_names,
+                    result.screening_rationale,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to extract structured shortlist: %s; "
+                    "falling back to empty shortlist.", exc,
+                )
+        return [], [], ""
+
+    def sector_scan(
+        self,
+        board_name: str,
+        trade_date: str,
+        region: str = "CN",
+        classification: str = "industry",
+        top_n: int = 5,
+        run_deep: bool = True,
+    ) -> dict:
+        """Run a sector / board deep scan.
+
+        Args:
+            board_name: Board name, e.g. ``"半导体"`` (CN) or ``"technology"`` (US).
+            trade_date: Trading date YYYY-MM-DD.
+            region: ``"CN"`` uses akshare / Eastmoney boards;
+                    ``"US"`` uses yfinance GICS sectors.
+            classification: Board classification — ``"industry"``,
+                            ``"concept"``, or (v2) ``"sw"``.
+            top_n: Number of shortlisted stocks to deep-analyze in Phase 3.
+            run_deep: If ``False``, skip Phase 3-4 and return the sector
+                      overview + shortlist only.
+
+        Returns:
+            dict with keys: ``sector_overview_report``, ``shortlist``,
+            ``shortlist_names``, ``screening_report``,
+            ``comparison_report``, ``per_stock_results`` (when
+            ``run_deep=True``), ``final_recommendation``.
+        """
+        from tradingagents.agents.analysts.sector_analyst import (
+            create_comparison_analyst,
+        )
+        from tradingagents.dataflows.symbol_utils import cn_code_to_yahoo
+
+        # ── Phase 1-2: Sector overview + screening (LangGraph) ───────────
+        init_state = {
+            "messages": [("human", board_name)],
+            "sector_of_interest": board_name,
+            "region": region,
+            "classification": classification,
+            "trade_date": str(trade_date),
+            "per_stock_results": [],  # empty until Phase 3
+        }
+        scan_result = self.sector_graph.invoke(init_state)
+
+        # ── Phase 2b: Extract structured shortlist from the report ──────
+        screening_report = scan_result.get("screening_report", "")
+        if screening_report and not scan_result.get("shortlist"):
+            shortlist, names, rationale = self._extract_shortlist(
+                screening_report, board_name, region, classification,
+            )
+            scan_result["shortlist"] = shortlist
+            scan_result["shortlist_names"] = names
+            if rationale:
+                scan_result["screening_report"] = rationale
+
+        if not run_deep:
+            return scan_result
+
+        # ── Phase 3: Per-stock deep analysis ────────────────────────────
+        shortlist = scan_result.get("shortlist", [])
+        shortlist_names = scan_result.get("shortlist_names", [])
+
+        # Safety cap: never deep-analyse more than top_n stocks
+        shortlist = shortlist[:top_n]
+        shortlist_names = shortlist_names[:len(shortlist)]
+
+        per_stock = []
+        for i, ticker in enumerate(shortlist):
+            # Convert bare CN ticker codes to Yahoo format for propagate()
+            if region == "CN" and "." not in ticker:
+                ticker = cn_code_to_yahoo(ticker)
+
+            name = shortlist_names[i] if i < len(shortlist_names) else ""
+
+            try:
+                final_state, decision = self.propagate(
+                    ticker, trade_date, asset_type="stock",
+                )
+                per_stock.append({
+                    "ticker": ticker,
+                    "name": name,
+                    "rating": parse_rating(
+                        final_state.get("final_trade_decision", "")
+                    ),
+                    "thesis": final_state.get("final_trade_decision", ""),
+                    "final_decision": final_state.get("final_trade_decision", ""),
+                })
+            except Exception as exc:
+                logger.warning(
+                    "propagate() failed for %s (%s): %s; skipping",
+                    ticker, name, exc,
+                )
+                per_stock.append({
+                    "ticker": ticker,
+                    "name": name,
+                    "rating": "n/a",
+                    "thesis": f"Analysis failed: {exc}",
+                    "final_decision": "",
+                })
+
+        # ── Phase 4: Cross-comparison (direct LLM call, not graph) ─────
+        if per_stock:
+            comp_agent = create_comparison_analyst(self.deep_thinking_llm)
+            comp_state = {
+                "sector_of_interest": board_name,
+                "region": region,
+                "per_stock_results": per_stock,
+            }
+            comp_result = comp_agent(comp_state)
+            comparison_report = comp_result.get("comparison_report", "")
+        else:
+            comparison_report = "No stocks were successfully deep-analyzed."
+
+        return {
+            **scan_result,
+            "per_stock_results": per_stock,
+            "comparison_report": comparison_report,
+        }
 
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""

@@ -74,3 +74,34 @@ class AgentState(MessagesState):
     ]
     final_trade_decision: Annotated[str, "Final decision made by the Risk Analysts"]
     past_context: Annotated[str, "Memory log context injected at run start (same-ticker decisions + cross-ticker lessons)"]
+
+
+# Sector scan state — used by the lightweight Sector Graph (Phase 1-2 + 4).
+class SectorScanState(MessagesState):
+    """State for the sector / board scanning pipeline."""
+
+    # ── Input ──────────────────────────────────────────────────────────
+    sector_of_interest: Annotated[str, "Board / sector name under analysis"]
+    region: Annotated[str, "Market region: CN / US"]
+    classification: Annotated[str, "Classification system: industry / concept / sw"]
+    trade_date: Annotated[str, "Trade date YYYY-MM-DD"]
+
+    # ── Phase 1: Sector Overview ──────────────────────────────────────
+    sector_overview_report: Annotated[str, "Full sector overview analysis report"]
+    board_components_raw: Annotated[str, "Raw constituent data for screening reference"]
+
+    # ── Phase 2: Screening ────────────────────────────────────────────
+    shortlist: Annotated[list[str], "Shortlisted ticker symbols (3-5)"]
+    shortlist_names: Annotated[list[str], "Company names matching shortlist"]
+    screening_report: Annotated[str, "Screening rationale report"]
+
+    # ── Phase 3: Deep analysis (populated by Python orchestrator) ────
+    per_stock_results: Annotated[
+        list[dict],
+        "Per-stock deep analysis results: "
+        "{ticker, name, rating, thesis, final_decision}",
+    ]
+
+    # ── Phase 4: Cross-comparison ────────────────────────────────────
+    comparison_report: Annotated[str, "Cross-comparison and ranking report"]
+    final_recommendation: Annotated[str, "Final recommendation with ranking"]

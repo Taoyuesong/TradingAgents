@@ -1,5 +1,7 @@
 # TradingAgents/graph/conditional_logic.py
 
+from langgraph.graph import END
+
 from tradingagents.agents.utils.agent_states import AgentState
 
 
@@ -71,3 +73,24 @@ class ConditionalLogic:
         if state["risk_debate_state"]["latest_speaker"].startswith("Conservative"):
             return "Neutral Analyst"
         return "Aggressive Analyst"
+
+    # ── Sector scanning conditional edges ──────────────────────────────
+    # These accept *any* MessagesState subclass (both AgentState and
+    # SectorScanState have ``messages``), so they are typed loosely.
+
+    def should_continue_sector(self, state):
+        """Sector Overview agent: continue tool loop or move to Screening?"""
+        messages = state["messages"]
+        last_message = messages[-1]
+        if last_message.tool_calls:
+            return "tools_sector_overview"
+        return "Msg Clear Sector"
+
+    def should_continue_screening(self, state):
+        """Screening agent: continue tool loop or end the graph?"""
+        messages = state["messages"]
+        last_message = messages[-1]
+        if last_message.tool_calls:
+            return "tools_sector_screening"
+        # Graph ends here — Phase 3 & 4 are handled in Python orchestration.
+        return END

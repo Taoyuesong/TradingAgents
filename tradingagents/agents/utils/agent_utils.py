@@ -22,6 +22,12 @@ from tradingagents.agents.utils.news_data_tools import (
     get_news,
 )
 from tradingagents.agents.utils.prediction_markets_tools import get_prediction_markets
+from tradingagents.agents.utils.sector_tools import (
+    get_board_components,
+    get_board_fund_flow,
+    get_board_index_trend,
+    get_board_list,
+)
 from tradingagents.agents.utils.technical_indicators_tools import get_indicators
 
 # Public surface: the data tools are imported here so agents and the graph
@@ -39,6 +45,10 @@ __all__ = [
     "get_macro_indicators",
     "get_prediction_markets",
     "get_verified_market_snapshot",
+    "get_board_components",
+    "get_board_list",
+    "get_board_index_trend",
+    "get_board_fund_flow",
     "build_instrument_context",
     "resolve_instrument_identity",
     "get_instrument_context_from_state",
@@ -181,6 +191,12 @@ def get_instrument_context_from_state(state: Mapping[str, Any]) -> str:
     context = state.get("instrument_context")
     if isinstance(context, str) and context.strip():
         return context
+
+    # Fall back to sector scan state (SectorScanState) when present.
+    sector = state.get("sector_of_interest")
+    if isinstance(sector, str) and sector.strip():
+        return f"Analyse the sector / board: '{sector}'."
+
     return build_instrument_context(
         str(state["company_of_interest"]),
         state.get("asset_type", "stock"),
