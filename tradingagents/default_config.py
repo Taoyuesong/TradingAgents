@@ -80,6 +80,7 @@ DEFAULT_CONFIG = _apply_env_overrides({
     "max_debate_rounds": 1,
     "max_risk_discuss_rounds": 1,
     "max_recur_limit": 100,
+    "max_sector_tool_rounds": 3,  # max tool-call retries per sector graph agent
     "analyst_concurrency_limit": 1,
     # News / data fetching parameters
     # Increase for longer lookback strategies or to broaden macro coverage;
@@ -124,10 +125,11 @@ DEFAULT_CONFIG = _apply_env_overrides({
     # CLI ``sector-scan`` command). Region-aware: CN → akshare, US → yfinance.
     "sector_scan_top_n": 5,
     "sector_scan_concurrency": 1,
-    "sector_scan_default_region": "US",
+    "sector_scan_default_region": "CN",
     "sector_scan_default_classification": "industry",
+    "sector_scan_holding_days": 21,
     "sector_data_vendors": {
-        "CN": "akshare",
+        "CN": "akshare,pywencai",  # akshare (eastmoney) first; pywencai (同花顺) fallback.
         "US": "yfinance",
     },
     # Data vendor for sector_data tool category (Phase B: registered in VENDOR_METHODS).

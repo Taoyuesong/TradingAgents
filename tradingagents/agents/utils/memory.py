@@ -48,6 +48,64 @@ class TradingMemoryLog:
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(entry)
 
+    # --- Sector scan write path (Phase A) ---
+
+    def store_sector_decision(
+        self,
+        board_name: str,
+        trade_date: str,
+        allocation: str,
+        shortlist: list[str],
+        shortlist_names: list[str],
+        per_stock_ratings: list[str],
+        sector_overview: str,
+        classification: str = "industry",
+        region: str = "CN",
+    ) -> None:
+        """Record a sector scan conclusion (Phase A write).
+
+        Uses the same ``trading_memory.md`` file as single-stock decisions,
+        with a ``sector:{board_name}`` ticker tag to distinguish entry types.
+        Stores ``classification`` and ``region`` in the body so the deferred
+        reflection can pick the right board-index API later.
+        """
+        if not self._log_path:
+            return
+
+        # Build the shortlist display
+        stock_lines = []
+        for i, (tkr, name) in enumerate(zip(shortlist, shortlist_names)):
+            r = per_stock_ratings[i] if i < len(per_stock_ratings) else "n/a"
+            stock_lines.append(f"  {i + 1}. {tkr} ({name}) — {r}")
+
+        entry_id = f"sector:{board_name}"
+
+        # Idempotency guard: don't create duplicate pending entries for the
+        # same (date, board) pair.
+        if self._log_path.exists():
+            raw = self._log_path.read_text(encoding="utf-8")
+            for line in raw.splitlines():
+                if (
+                    line.startswith(f"[{trade_date} | {entry_id} |")
+                    and line.endswith("| pending]")
+                ):
+                    return
+
+        tag = f"[{trade_date} | {entry_id} | {allocation} | pending]"
+        body = (
+            f"BOARD_SCAN:\n"
+            f"  Board: {board_name}\n"
+            f"  Region: {region}\n"
+            f"  Classification: {classification}\n"
+            f"  Allocation: {allocation}\n"
+            f"  Overview: {sector_overview[:300]}\n"
+            f"  Shortlist:\n"
+            + "\n".join(stock_lines)
+        )
+        entry = f"{tag}\n\nDECISION:\n{body}{self._SEPARATOR}"
+        with open(self._log_path, "a", encoding="utf-8") as f:
+            f.write(entry)
+
     # --- Read path (Phase A) ---
 
     def load_entries(self) -> list[dict]:
@@ -77,6 +135,10 @@ class TradingMemoryLog:
         for e in reversed(entries):
             if len(same) >= n_same and len(cross) >= n_cross:
                 break
+            # Skip sector-scan entries — they're not relevant to single-stock
+            # analysis context.
+            if e["ticker"].startswith("sector:"):
+                continue
             if e["ticker"] == ticker and len(same) < n_same:
                 same.append(e)
             elif e["ticker"] != ticker and len(cross) < n_cross:
@@ -92,6 +154,35 @@ class TradingMemoryLog:
         if cross:
             parts.append("Recent cross-ticker lessons:")
             parts.extend(self._format_reflection_only(e) for e in cross)
+        return "\n\n".join(parts)
+
+    def get_sector_past_context(self, board_name: str, n_entries: int = 3) -> str:
+        """Return past sector scan reflections for *board_name*.
+
+        Only returns resolved (non-pending) entries whose ticker matches
+        ``sector:{board_name}``, formatted for injection into the Phase 4
+        Comparison Agent prompt.
+        """
+        entry_id = f"sector:{board_name}"
+        entries = [
+            e for e in self.load_entries()
+            if e["ticker"] == entry_id and not e.get("pending")
+        ]
+        if not entries:
+            return ""
+
+        parts = [f"## Historical Sector Scan Reflections ({board_name})"]
+        for e in entries[-n_entries:]:
+            tag = (
+                f"[{e['date']} | {e['rating']}"
+                f" | {e['raw'] or 'n/a'} | {e['alpha'] or 'n/a'}"
+                f" | {e['holding'] or 'n/a'}]"
+            )
+            reflection = e.get("reflection", "")
+            if reflection:
+                parts.append(f"{tag}\n{reflection}")
+            else:
+                parts.append(f"{tag}\n{e.get('decision', '')[:300]}")
         return "\n\n".join(parts)
 
     # --- Update path (Phase B) ---

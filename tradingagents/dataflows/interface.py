@@ -23,6 +23,12 @@ from .akshare_sector import (
     get_board_index_trend_akshare,
     get_board_list_akshare,
 )
+from .pywencai_sector import (
+    get_board_components_pywencai,
+    get_board_fund_flow_pywencai,
+    get_board_index_trend_pywencai,
+    get_board_list_pywencai,
+)
 from .fred import get_macro_data as get_fred_macro_data
 from .polymarket import get_prediction_markets as get_polymarket_prediction_markets
 from .yfinance_sector import (
@@ -103,6 +109,7 @@ VENDOR_LIST = [
     "polymarket",
     "alpha_vantage",
     "akshare",
+    "pywencai",
 ]
 
 # Mapping of methods to their vendor-specific implementations
@@ -159,17 +166,21 @@ VENDOR_METHODS = {
     "get_board_components": {
         "akshare": get_board_components_akshare,
         "yfinance": get_board_components_yfinance,
+        "pywencai": get_board_components_pywencai,
     },
     "get_board_list": {
         "akshare": get_board_list_akshare,
         "yfinance": get_board_list_yfinance,
+        "pywencai": get_board_list_pywencai,
     },
     "get_board_index_trend": {
         "akshare": get_board_index_trend_akshare,
         "yfinance": get_board_index_trend_yfinance,
+        "pywencai": get_board_index_trend_pywencai,
     },
     "get_board_fund_flow": {
         "akshare": get_board_fund_flow_akshare,
+        "pywencai": get_board_fund_flow_pywencai,
     },
 }
 

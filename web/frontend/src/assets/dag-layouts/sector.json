@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    { "id": "overview", "type": "phase", "label": "板块全景\nSector Overview", "position": { "x": 0, "y": 120 } },
+    { "id": "screening", "type": "phase", "label": "智能选股\nScreening", "position": { "x": 280, "y": 120 } },
+    { "id": "per_stock", "type": "phase", "label": "逐股深度分析\nPer-Stock Deep", "position": { "x": 560, "y": 120 } },
+    { "id": "comparison", "type": "phase", "label": "横向对比\nComparison", "position": { "x": 840, "y": 120 } }
+  ],
+  "edges": [
+    { "id": "e-ov-sc", "source": "overview", "target": "screening", "animated": false },
+    { "id": "e-sc-ps", "source": "screening", "target": "per_stock", "animated": false },
+    { "id": "e-ps-cm", "source": "per_stock", "target": "comparison", "animated": false }
+  ]
+}

@@ -385,71 +385,42 @@ def render_screening_result(result: ScreeningResult) -> str:
     return "\n".join(lines)
 
 
-class StockComparisonEntry(BaseModel):
-    """A single stock in the cross-comparison ranking."""
-
-    ticker: str = Field(description="Ticker symbol with exchange suffix")
-    name: str = Field(description="Company display name")
-    rating: PortfolioRating = Field(
-        description="Rating from individual deep analysis"
-    )
-    thesis_summary: str = Field(
-        description="One-line investment thesis distilled from "
-                    "the full analysis report."
-    )
+# ---------------------------------------------------------------------------
+# Decision attribution (web UI: "why this rating?")
+# ---------------------------------------------------------------------------
 
 
-class SectorComparisonReport(BaseModel):
-    """Structured output from the Comparison Agent (Phase 4)."""
+class AttributionSignal(str, Enum):
+    bullish = "bullish"
+    neutral = "neutral"
+    bearish = "bearish"
 
-    ranking: list[StockComparisonEntry] = Field(
-        description="Ranked list from most to least attractive",
+
+class AttributionFactor(BaseModel):
+    """One factor that contributed to the final rating."""
+
+    source: str = Field(
+        description="Which analyst/debate the factor comes from: "
+                    "market, sentiment, news, fundamentals, investment_debate, "
+                    "risk_debate, or trader."
     )
-    comparison_table_md: str = Field(
-        description=(
-            "A Markdown comparison table contrasting the shortlisted stocks "
-            "across key dimensions: valuation, growth, momentum, risk, "
-            "and analyst consensus."
-        ),
+    signal: AttributionSignal = Field(description="Bullish / neutral / bearish.")
+    weight: float = Field(
+        ge=0.0, le=1.0,
+        description="Relative contribution to the final rating (0-1). "
+                    "Weights across all factors should sum to ~1.0.",
     )
-    top_pick_rationale: str = Field(
-        description=(
-            "Detailed explanation of why the #1 ranked stock beats the "
-            "runner-up. Must cite specific evidence from the analysis reports."
-        ),
+    reason: str = Field(description="One-sentence reason citing the evidence.")
+
+
+class DecisionAttribution(BaseModel):
+    """Structured attribution extracted from the Portfolio Manager's decision."""
+
+    factors: list[AttributionFactor] = Field(
+        description="The 3-6 factors that drove the final rating, ranked by weight."
     )
-    sector_allocation: str = Field(
-        description=(
-            "Recommended sector-level position sizing: overweigh / equal-weight "
-            "/ underweigh, with rationale and suggested portfolio percentage."
-        ),
+    summary: str = Field(
+        description="One-sentence summary of why the rating came out the way it did."
     )
 
 
-def render_comparison_report(report: SectorComparisonReport) -> str:
-    """Render a SectorComparisonReport to markdown."""
-    lines = [
-        f"## Sector Comparison & Ranking",
-        f"",
-        f"### Ranking",
-        f"",
-    ]
-    for i, entry in enumerate(report.ranking, start=1):
-        lines.append(f"{i}. **{entry.ticker}** ({entry.name}): "
-                     f"{entry.rating.value} — {entry.thesis_summary}")
-
-    lines.extend([
-        f"",
-        f"### Why #1 Beats #2",
-        f"",
-        report.top_pick_rationale,
-        f"",
-        f"### Comparison Table",
-        f"",
-        report.comparison_table_md,
-        f"",
-        f"### Sector Allocation",
-        f"",
-        report.sector_allocation,
-    ])
-    return "\n".join(lines)

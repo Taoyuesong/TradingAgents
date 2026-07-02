@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,7 @@ class TradingAgentsGraph:
         self.conditional_logic = ConditionalLogic(
             max_debate_rounds=self.config["max_debate_rounds"],
             max_risk_discuss_rounds=self.config["max_risk_discuss_rounds"],
+            max_sector_tool_rounds=self.config.get("max_sector_tool_rounds", 3),
         )
         self.graph_setup = GraphSetup(
             self.quick_thinking_llm,
@@ -128,6 +130,7 @@ class TradingAgentsGraph:
         # State tracking
         self.curr_state = None
         self.ticker = None
+        self.selected_analysts = tuple(selected_analysts)
         self.log_states_dict = {}  # date to full state dict
 
         # Set up the main single-stock analysis graph
@@ -245,6 +248,59 @@ class TradingAgentsGraph:
                 return benchmark
         return benchmark_map.get("", "SPY")
 
+    def preflight_data_check(
+        self, ticker: str, trade_date: str,
+        selected_analysts: tuple[str, ...] | None = None,
+    ) -> None:
+        """Probe each selected hard-data analyst's primary data source BEFORE
+        the LLM pipeline runs.  Raises :class:`NoMarketDataError` if a
+        selected ``market`` / ``fundamentals`` analyst would receive no data
+        at all — aborting honestly rather than letting downstream agents
+        debate/decide on hollow, hallucinated reports.
+
+        Only the hard-data analysts (market, fundamentals) are gated.  News
+        and social are soft data: an empty feed shouldn't abort the whole run.
+        """
+        from tradingagents.dataflows.errors import NoMarketDataError
+        from tradingagents.dataflows.interface import route_to_vendor
+
+        analysts = selected_analysts or self.selected_analysts
+        start = (datetime.strptime(str(trade_date), "%Y-%m-%d")
+                 - timedelta(days=30)).strftime("%Y-%m-%d")
+
+        # (analyst_key, callable probe) — only the hard-data analysts.
+        probes: dict[str, Any] = {}
+        if "market" in analysts:
+            probes["market"] = lambda: route_to_vendor(
+                "get_stock_data", ticker, start, str(trade_date))
+        if "fundamentals" in analysts:
+            probes["fundamentals"] = lambda: route_to_vendor(
+                "get_fundamentals", ticker, str(trade_date))
+
+        failed: list[str] = []
+        for key, probe in probes.items():
+            try:
+                result = probe() or ""
+            except Exception as exc:
+                logger.warning("preflight %s probe raised for %s: %s", key, ticker, exc)
+                failed.append(key)
+                continue
+            if not result.strip() or "NO_DATA_AVAILABLE" in result:
+                failed.append(key)
+
+        if failed:
+            raise NoMarketDataError(
+                ticker,
+                canonical=ticker,
+                detail=(
+                    f"Selected analyst(s) {failed} could not obtain any data "
+                    f"for '{ticker}' on {trade_date}. Aborting before analysis "
+                    f"to avoid producing a baseless decision. Check the data "
+                    f"source / network and retry, or deselect the failing "
+                    f"analyst(s)."
+                ),
+            )
+
     def _fetch_returns(
         self, ticker: str, trade_date: str, holding_days: int = 5,
         benchmark: str = "SPY",
@@ -290,6 +346,208 @@ class TradingAgentsGraph:
             )
             return None, None, None
 
+    def _fetch_board_return(
+        self,
+        board_name: str,
+        trade_date: str,
+        region: str = "CN",
+        classification: str = "industry",
+        holding_days: int = 21,
+    ) -> float | None:
+        """Fetch sector / board index return over *holding_days* from *trade_date*.
+
+        CN region uses akshare's ``stock_board_industry_hist_em``; US region
+        uses yfinance's ``Sector.ticker.history``.  Returns ``None`` when
+        price data is unavailable.
+        """
+        from datetime import timedelta
+
+        try:
+            start = datetime.strptime(trade_date, "%Y-%m-%d")
+            end = start + timedelta(days=holding_days + 7)
+        except (ValueError, TypeError):
+            return None
+
+        try:
+            vendor_cfg = self.config.get("sector_data_vendors", {}).get("CN", "")
+            if region == "CN" and "akshare" in vendor_cfg:
+                import akshare as ak
+                if classification == "concept":
+                    # Concept boards use a different akshare endpoint and a
+                    # different period vocabulary ("daily" vs "日k").
+                    df = ak.stock_board_concept_hist_em(
+                        symbol=board_name,
+                        start_date=start.strftime("%Y%m%d"),
+                        end_date=end.strftime("%Y%m%d"),
+                        period="daily",
+                        adjust="qfq",
+                    )
+                else:
+                    df = ak.stock_board_industry_hist_em(
+                        symbol=board_name,
+                        start_date=start.strftime("%Y%m%d"),
+                        end_date=end.strftime("%Y%m%d"),
+                        period="日k",
+                        adjust="qfq",
+                    )
+                if df is None or df.empty or len(df) < 2:
+                    return None
+                closes = df["收盘"].astype(float)
+                actual_days = min(holding_days, len(closes) - 1)
+                return float((closes.iloc[actual_days] - closes.iloc[0]) / closes.iloc[0])
+            else:
+                # US / yfinance path: Sector.ticker.history()
+                sector = yf.Sector(board_name)
+                bench_hist = sector.ticker.history(
+                    start=trade_date,
+                    end=end.strftime("%Y-%m-%d"),
+                )
+                if len(bench_hist) < 2:
+                    return None
+                closes = bench_hist["Close"]
+                actual_days = min(holding_days, len(closes) - 1)
+                return float((closes.iloc[actual_days] - closes.iloc[0]) / closes.iloc[0])
+        except Exception as exc:
+            logger.warning(
+                "Could not fetch board return for %s (region=%s): %s",
+                board_name, region, exc,
+            )
+            return None
+
+    @staticmethod
+    def _parse_shortlist_from_decision(decision_text: str) -> list[str]:
+        """Extract ticker symbols from a sector scan DECISION block.
+
+        Looks for numbered list entries like ``1. 002371.SZ (北方华创) — Buy``
+        """
+        import re
+        pattern = re.compile(r'\d+\.\s+([A-Za-z0-9.]+)\s*\(')
+        matches = pattern.findall(decision_text)
+        return list(dict.fromkeys(matches))  # dedup, preserve order
+
+    def _reflect_on_sector_decision(self, entry: dict) -> dict | None:
+        """Reflect on a past sector scan decision once outcomes are known.
+
+        Parses the shortlist from the decision text, fetches actual returns
+        for each recommended stock and the board index, then calls the LLM
+        to produce a reflection.
+        """
+        board_name = entry["ticker"].replace("sector:", "", 1)
+        trade_date = entry["date"]
+        decision_text = entry.get("decision", "")
+
+        # Parse classification / region from the stored DECISION block so we
+        # pick the right board-index endpoint (industry vs concept).
+        classification = "industry"
+        m = re.search(r"Classification:\s*(\S+)", decision_text)
+        if m:
+            classification = m.group(1).strip().lower()
+        region = "CN"
+        m = re.search(r"Region:\s*(\S+)", decision_text)
+        if m:
+            region = m.group(1).strip().upper()
+
+        holding_days = self.config.get("sector_scan_holding_days", 21)
+
+        # Parse shortlist from the structured DECISION block
+        shortlist = self._parse_shortlist_from_decision(decision_text)
+        if not shortlist:
+            # Fallback: try to find any ticker-like codes in the text
+            shortlist = re.findall(
+                r'\b([A-Z0-9]+\.(?:SS|SZ|HK|T|L|NS|BO|AX|TO))\b',
+                decision_text,
+            )
+
+        # If we still can't extract tickers, skip reflection — can't
+        # measure outcomes without knowing which stocks were picked.
+        if not shortlist:
+            logger.warning(
+                "Cannot resolve sector pending for %s on %s: "
+                "no ticker codes in decision text.",
+                board_name, trade_date,
+            )
+            return None
+
+        # Fetch outcomes for each stock (reuse _fetch_returns).  Use the
+        # SAME holding window as the board index so stock vs sector returns
+        # are comparable in the reflection prompt.
+        stock_outcomes = []
+        for ticker in shortlist:
+            benchmark = self._resolve_benchmark(ticker)
+            raw, alpha, days = self._fetch_returns(
+                ticker, trade_date, holding_days=holding_days,
+                benchmark=benchmark,
+            )
+            stock_outcomes.append({"ticker": ticker, "raw": raw, "alpha": alpha})
+
+        # Fetch board index return
+        board_return = self._fetch_board_return(
+            board_name, trade_date, region=region,
+            classification=classification,
+            holding_days=holding_days,
+        )
+
+        if board_return is None:
+            # Can't reflect without the sector-level return — skip,
+            # will retry on the next scan.
+            return None
+
+        # Benchmark for alpha on the board itself
+        board_benchmark = self._resolve_benchmark(
+            shortlist[0] if shortlist else "SPY"
+        )
+        bench_ret = None
+        try:
+            bench_hist = yf.Ticker(board_benchmark).history(
+                start=trade_date,
+                end=(datetime.strptime(trade_date, "%Y-%m-%d")
+                     + timedelta(days=self.config.get("sector_scan_holding_days", 21) + 7))
+                     .strftime("%Y-%m-%d"),
+            )
+            if len(bench_hist) >= 2:
+                actual = min(
+                    self.config.get("sector_scan_holding_days", 21),
+                    len(bench_hist) - 1,
+                )
+                bench_ret = float(
+                    (bench_hist["Close"].iloc[actual] - bench_hist["Close"].iloc[0])
+                    / bench_hist["Close"].iloc[0]
+                )
+        except Exception:
+            pass
+
+        reflection = self.reflector.reflect_on_sector_scan(
+            decision_text=decision_text,
+            board_return=board_return,
+            benchmark_return=bench_ret,
+            stock_outcomes=stock_outcomes,
+            benchmark_name=board_benchmark,
+        )
+
+        return {
+            "trade_date": trade_date,
+            "ticker": f"sector:{board_name}",
+            "raw_return": board_return,
+            "alpha_return": (board_return - bench_ret) if bench_ret is not None else 0.0,
+            "holding_days": self.config.get("sector_scan_holding_days", 21),
+            "reflection": reflection,
+        }
+
+    def _format_sector_reflections(self, reflections: list[dict]) -> str | None:
+        """Format resolved sector reflections for injection into Phase 4 prompt."""
+        if not reflections:
+            return None
+        parts = []
+        for r in reflections:
+            raw_str = f"{r.get('raw_return', 0):+.1%}" if r.get('raw_return') is not None else "n/a"
+            alpha_str = f"{r.get('alpha_return', 0):+.1%}" if r.get('alpha_return') is not None else "n/a"
+            parts.append(
+                f"### Sector Scan [{r['trade_date']}]\n"
+                f"Sector return: {raw_str}, Alpha: {alpha_str}\n\n"
+                f"{r.get('reflection', '')}"
+            )
+        return "\n\n".join(parts)
+
     def _resolve_pending_entries(self, ticker: str) -> None:
         """Resolve pending log entries for ticker at the start of a new run.
 
@@ -330,6 +588,39 @@ class TradingAgentsGraph:
         if updates:
             self.memory_log.batch_update_with_outcomes(updates)
 
+    def _resolve_sector_pending(self, board_name: str) -> str | None:
+        """Resolve pending sector scan entries for *board_name*."""
+        pending = [
+            e for e in self.memory_log.get_pending_entries()
+            if e["ticker"] == f"sector:{board_name}"
+        ]
+        if not pending:
+            return None
+
+        updates = []
+        for entry in pending:
+            try:
+                outcome = self._reflect_on_sector_decision(entry)
+                if outcome is not None:
+                    updates.append(outcome)
+            except Exception as exc:
+                logger.warning(
+                    "Skipping sector reflection for %s on %s: %s",
+                    board_name, entry.get("date", "?"), exc,
+                )
+                continue
+
+        if updates:
+            try:
+                self.memory_log.batch_update_with_outcomes(updates)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to write sector reflection updates for %s: %s",
+                    board_name, exc,
+                )
+
+        return self._format_sector_reflections(updates)
+
     def resolve_instrument_context(self, ticker: str, asset_type: str = "stock") -> str:
         """Resolve ticker identity once and return the full instrument context.
 
@@ -356,6 +647,11 @@ class TradingAgentsGraph:
 
         # Resolve any pending memory-log entries for this ticker before the pipeline runs.
         self._resolve_pending_entries(company_name)
+
+        # Pre-flight data check: abort honestly if a selected hard-data
+        # analyst (market/fundamentals) would receive no data at all.
+        if asset_type == "stock":
+            self.preflight_data_check(company_name, trade_date)
 
         # Recompile with a checkpointer if the user opted in.
         if self.config.get("checkpoint_enabled"):
@@ -448,20 +744,14 @@ class TradingAgentsGraph:
 
         Uses ``ScreeningResult`` structured output to extract ticker
         codes, company names, rationale, and sector outlook.  Falls
-        back to a best-effort parse when structured output is
-        unavailable.
+        back to a regex parse of the report text when structured output
+        is unavailable or fails — never makes more than one LLM call.
         """
-        from tradingagents.agents.schemas import (
-            BoardClassification,
-            ScreeningResult,
-            render_screening_result,
-        )
-        from tradingagents.agents.utils.structured import (
-            bind_structured,
-            invoke_structured_or_freetext,
-        )
+        import re
 
-        cf = BoardClassification(classification)
+        from tradingagents.agents.schemas import ScreeningResult
+        from tradingagents.agents.utils.structured import bind_structured
+
         prompt = (
             f"You just wrote this screening report for the '{board_name}' sector "
             f"(region: {region}, classification: {classification}).\n\n"
@@ -473,16 +763,8 @@ class TradingAgentsGraph:
         structured_llm = bind_structured(
             self.quick_thinking_llm, ScreeningResult, "Screening Agent"
         )
-        rendered = invoke_structured_or_freetext(
-            structured_llm,
-            self.quick_thinking_llm,
-            prompt,
-            render_screening_result,
-            "Screening Agent",
-        )
-        # Try to get the structured result — the render function produces
-        # markdown, but we need the Pydantic list.  We optimistically
-        # re-invoke the structured LLM and catch the Pydantic instance.
+
+        # Single structured call → Pydantic object with the shortlist fields.
         if structured_llm is not None:
             try:
                 result: ScreeningResult = structured_llm.invoke(prompt)
@@ -494,9 +776,20 @@ class TradingAgentsGraph:
             except Exception as exc:
                 logger.warning(
                     "Failed to extract structured shortlist: %s; "
-                    "falling back to empty shortlist.", exc,
+                    "falling back to regex parse of the report.", exc,
                 )
-        return [], [], ""
+
+        # Free-text fallback: pull ticker-like tokens (with or without a
+        # Yahoo exchange suffix) straight out of the screening report.
+        text = screening_report or ""
+        tickers = re.findall(
+            r'\b(\d{6}\.(?:SS|SZ|BJ)|[A-Z]{1,5}\.?(?:HK|T|L|NS|BO)|\d{6})\b',
+            text,
+        )
+        seen: set[str] = set()
+        deduped = [t for t in tickers if not (t in seen or seen.add(t))]
+        return deduped[:5], [], ""
+
 
     def sector_scan(
         self,
@@ -531,6 +824,9 @@ class TradingAgentsGraph:
         )
         from tradingagents.dataflows.symbol_utils import cn_code_to_yahoo
 
+        # ── Phase 0: Resolve pending sector entries from prior scans ──
+        sector_past = self._resolve_sector_pending(board_name)
+
         # ── Phase 1-2: Sector overview + screening (LangGraph) ───────────
         init_state = {
             "messages": [("human", board_name)],
@@ -541,6 +837,22 @@ class TradingAgentsGraph:
             "per_stock_results": [],  # empty until Phase 3
         }
         scan_result = self.sector_graph.invoke(init_state)
+
+        # ── Reject runs with no real data ──────────────────────────────
+        if not self._check_sector_data_available(scan_result):
+            from tradingagents.dataflows.errors import NoMarketDataError
+            raise NoMarketDataError(
+                board_name,
+                canonical=board_name,
+                detail=(
+                    f"No sector data could be retrieved for '{board_name}' "
+                    f"(region={region}, classification={classification}). "
+                    f"The data source may be unreachable or the board name "
+                    f"may not exist. Check network connectivity and try a "
+                    f"different board name or classification (e.g. "
+                    f"-c concept)."
+                ),
+            )
 
         # ── Phase 2b: Extract structured shortlist from the report ──────
         screening_report = scan_result.get("screening_report", "")
@@ -554,6 +866,8 @@ class TradingAgentsGraph:
                 scan_result["screening_report"] = rationale
 
         if not run_deep:
+            # Even in no-deep mode, persist what we have.
+            self._log_sector_state(board_name, trade_date, scan_result)
             return scan_result
 
         # ── Phase 3: Per-stock deep analysis ────────────────────────────
@@ -564,12 +878,16 @@ class TradingAgentsGraph:
         shortlist = shortlist[:top_n]
         shortlist_names = shortlist_names[:len(shortlist)]
 
+        # Normalise bare CN ticker codes to Yahoo format ONCE, up front, so
+        # the same canonical form is used for both propagate() and the
+        # stored memory-log entry (reflection re-parses those tickers).
+        if region == "CN":
+            shortlist = [
+                cn_code_to_yahoo(t) if "." not in t else t for t in shortlist
+            ]
+
         per_stock = []
         for i, ticker in enumerate(shortlist):
-            # Convert bare CN ticker codes to Yahoo format for propagate()
-            if region == "CN" and "." not in ticker:
-                ticker = cn_code_to_yahoo(ticker)
-
             name = shortlist_names[i] if i < len(shortlist_names) else ""
 
             try:
@@ -598,6 +916,10 @@ class TradingAgentsGraph:
                     "final_decision": "",
                 })
 
+        # ── Phase 3.5: Inject past sector reflections ──────────────────
+        if sector_past is None:
+            sector_past = self.memory_log.get_sector_past_context(board_name)
+
         # ── Phase 4: Cross-comparison (direct LLM call, not graph) ─────
         if per_stock:
             comp_agent = create_comparison_analyst(self.deep_thinking_llm)
@@ -605,16 +927,240 @@ class TradingAgentsGraph:
                 "sector_of_interest": board_name,
                 "region": region,
                 "per_stock_results": per_stock,
+                "sector_past_context": sector_past or "",
             }
             comp_result = comp_agent(comp_state)
             comparison_report = comp_result.get("comparison_report", "")
         else:
             comparison_report = "No stocks were successfully deep-analyzed."
 
-        return {
+        result = {
             **scan_result,
             "per_stock_results": per_stock,
             "comparison_report": comparison_report,
+        }
+
+        # ── Persistence ────────────────────────────────────────────────
+        # L1: Auto-save JSON state snapshot (unconditional)
+        self._log_sector_state(board_name, trade_date, result)
+
+        # L2: Store sector decision in memory log for future reflection.
+        # Only when at least one stock produced a real rating — otherwise we'd
+        # persist a garbage entry from a fully-failed Phase 3.
+        if per_stock and comparison_report and any(
+            s.get("rating", "n/a") != "n/a" for s in per_stock
+        ):
+            allocation = self._extract_allocation_from_report(comparison_report)
+            self.memory_log.store_sector_decision(
+                board_name=board_name,
+                trade_date=trade_date,
+                allocation=allocation,
+                shortlist=shortlist,
+                shortlist_names=shortlist_names[:len(shortlist)],
+                per_stock_ratings=[s["rating"] for s in per_stock],
+                sector_overview=scan_result.get("sector_overview_report", ""),
+                classification=classification,
+                region=region,
+            )
+
+        return result
+
+    def stream_sector_scan(
+        self,
+        board_name: str,
+        trade_date: str,
+        region: str = "CN",
+        classification: str = "industry",
+        top_n: int = 5,
+        run_deep: bool = True,
+    ):
+        """Streaming variant of :meth:`sector_scan` for the web frontend.
+
+        Yields sector-typed event dicts (``{"type": ...}``) as the scan
+        progresses through Phase 1-4.  Mirrors ``sector_scan()`` exactly —
+        same data, same persistence — but emits incremental progress instead
+        of returning one opaque dict.  The CLI keeps using ``sector_scan()``;
+        only the web runner consumes this generator.
+        """
+        from tradingagents.agents.analysts.sector_analyst import (
+            create_comparison_analyst,
+        )
+        from tradingagents.dataflows.symbol_utils import cn_code_to_yahoo
+
+        def _ev(**kw):
+            return kw
+
+        # ── Phase 0: Resolve pending sector entries ─────────────────────
+        try:
+            sector_past = self._resolve_sector_pending(board_name)
+        except Exception as exc:
+            logger.warning("sector phase0 resolve failed: %s", exc)
+            sector_past = None
+
+        yield _ev(type="phase", phase="overview", status="in_progress")
+
+        # ── Phase 1-2: stream the sector LangGraph ──────────────────────
+        init_state = {
+            "messages": [("human", board_name)],
+            "sector_of_interest": board_name,
+            "region": region,
+            "classification": classification,
+            "trade_date": str(trade_date),
+            "per_stock_results": [],
+        }
+        scan_result: dict = {}
+        args = {"stream_mode": "values"}
+        try:
+            for chunk in self.sector_graph.stream(init_state, **args):
+                scan_result.update(chunk)
+                if chunk.get("sector_overview_report"):
+                    yield _ev(type="report_section", section="sector_overview",
+                              content=chunk["sector_overview_report"])
+                if chunk.get("screening_report"):
+                    yield _ev(type="report_section", section="screening",
+                              content=chunk["screening_report"])
+        except Exception as exc:
+            yield _ev(type="error", message=f"Sector graph failed: {exc}",
+                      recoverable=False)
+            return
+
+        # Reject runs with no real data.
+        if not self._check_sector_data_available(scan_result):
+            yield _ev(type="error",
+                      message=f"No sector data for '{board_name}' — data source unreachable or board name invalid.",
+                      recoverable=False)
+            return
+
+        yield _ev(type="phase", phase="overview", status="completed")
+        yield _ev(type="phase", phase="screening", status="completed")
+
+        # ── Phase 2b: Extract structured shortlist ─────────────────────
+        screening_report = scan_result.get("screening_report", "")
+        if screening_report and not scan_result.get("shortlist"):
+            try:
+                shortlist, names, rationale = self._extract_shortlist(
+                    screening_report, board_name, region, classification,
+                )
+                scan_result["shortlist"] = shortlist
+                scan_result["shortlist_names"] = names
+                if rationale:
+                    scan_result["screening_report"] = rationale
+            except Exception as exc:
+                logger.warning("sector shortlist extract failed: %s", exc)
+
+        shortlist = scan_result.get("shortlist", [])[:top_n]
+        shortlist_names = scan_result.get("shortlist_names", [])[:len(shortlist)]
+        if region == "CN":
+            shortlist = [cn_code_to_yahoo(t) if "." not in t else t for t in shortlist]
+
+        yield _ev(type="shortlist", tickers=shortlist,
+                  names=shortlist_names[:len(shortlist)])
+
+        if not run_deep:
+            try:
+                self._log_sector_state(board_name, trade_date, scan_result)
+            except Exception as exc:
+                logger.warning("sector _log_sector_state failed: %s", exc)
+            yield _ev(type="final", signal="", final_state=self._sector_final_state(scan_result, [], ""))
+            return
+
+        # ── Phase 3: Per-stock deep analysis ────────────────────────────
+        yield _ev(type="phase", phase="per_stock", status="in_progress")
+        per_stock = []
+        for i, ticker in enumerate(shortlist):
+            name = shortlist_names[i] if i < len(shortlist_names) else ""
+            yield _ev(type="per_stock_status", ticker=ticker, name=name,
+                      status="in_progress", index=i)
+            try:
+                final_state, _ = self.propagate(ticker, trade_date, asset_type="stock")
+                rating = parse_rating(final_state.get("final_trade_decision", ""))
+                thesis = final_state.get("final_trade_decision", "")
+                per_stock.append({
+                    "ticker": ticker, "name": name, "rating": rating,
+                    "thesis": thesis, "final_decision": thesis,
+                })
+                yield _ev(type="per_stock_result", ticker=ticker, name=name,
+                          rating=rating, thesis=thesis, index=i)
+            except Exception as exc:
+                logger.warning("propagate failed for %s: %s", ticker, exc)
+                per_stock.append({
+                    "ticker": ticker, "name": name, "rating": "n/a",
+                    "thesis": f"Analysis failed: {exc}", "final_decision": "",
+                })
+                yield _ev(type="per_stock_result", ticker=ticker, name=name,
+                          rating="n/a", thesis=f"Analysis failed: {exc}", index=i)
+
+        yield _ev(type="phase", phase="per_stock", status="completed")
+
+        # ── Phase 3.5: past reflections ─────────────────────────────────
+        if sector_past is None:
+            try:
+                sector_past = self.memory_log.get_sector_past_context(board_name)
+            except Exception:
+                sector_past = None
+
+        # ── Phase 4: Cross-comparison ───────────────────────────────────
+        yield _ev(type="phase", phase="comparison", status="in_progress")
+        if per_stock:
+            try:
+                comp_agent = create_comparison_analyst(self.deep_thinking_llm)
+                comp_state = {
+                    "sector_of_interest": board_name,
+                    "region": region,
+                    "per_stock_results": per_stock,
+                    "sector_past_context": sector_past or "",
+                }
+                comparison_report = comp_agent(comp_state).get("comparison_report", "")
+            except Exception as exc:
+                logger.warning("comparison agent failed: %s", exc)
+                comparison_report = f"Comparison failed: {exc}"
+        else:
+            comparison_report = "No stocks were successfully deep-analyzed."
+        yield _ev(type="report_section", section="comparison", content=comparison_report)
+        yield _ev(type="phase", phase="comparison", status="completed")
+
+        result = {**scan_result, "per_stock_results": per_stock,
+                  "comparison_report": comparison_report}
+
+        # ── Persistence (same as sector_scan) ───────────────────────────
+        try:
+            self._log_sector_state(board_name, trade_date, result)
+        except Exception as exc:
+            logger.warning("sector _log_sector_state failed: %s", exc)
+        allocation = ""
+        if per_stock and comparison_report and any(
+            s.get("rating", "n/a") != "n/a" for s in per_stock
+        ):
+            try:
+                allocation = self._extract_allocation_from_report(comparison_report)
+                self.memory_log.store_sector_decision(
+                    board_name=board_name, trade_date=trade_date,
+                    allocation=allocation, shortlist=shortlist,
+                    shortlist_names=shortlist_names[:len(shortlist)],
+                    per_stock_ratings=[s["rating"] for s in per_stock],
+                    sector_overview=scan_result.get("sector_overview_report", ""),
+                    classification=classification, region=region,
+                )
+            except Exception as exc:
+                logger.warning("sector store_decision failed: %s", exc)
+
+        yield _ev(type="final", signal=allocation,
+                  final_state=self._sector_final_state(result, per_stock, comparison_report))
+
+    @staticmethod
+    def _sector_final_state(scan_result: dict, per_stock: list, comparison: str) -> dict:
+        """Build a JSON-safe final-state summary for the frontend."""
+        return {
+            "sector_of_interest": scan_result.get("sector_of_interest", ""),
+            "trade_date": scan_result.get("trade_date", ""),
+            "region": scan_result.get("region", ""),
+            "classification": scan_result.get("classification", ""),
+            "sector_overview_report": scan_result.get("sector_overview_report", ""),
+            "screening_report": scan_result.get("screening_report", ""),
+            "shortlist": scan_result.get("shortlist", []),
+            "shortlist_names": scan_result.get("shortlist_names", []),
+            "per_stock_results": per_stock,
+            "comparison_report": comparison,
         }
 
     def _log_state(self, trade_date, final_state):
@@ -658,6 +1204,120 @@ class TradingAgentsGraph:
         log_path = directory / f"full_states_log_{trade_date}.json"
         with open(log_path, "w", encoding="utf-8") as f:
             json.dump(self.log_states_dict[str(trade_date)], f, indent=4)
+
+    @staticmethod
+    def _check_sector_data_available(scan_result: dict) -> bool:
+        """Return True if at least one sector-data tool returned real data.
+
+        Real data is identified by the formatted-report markers that the
+        vendor functions use (e.g. ``# Board Constituents:``).  Tool
+        responses that are error strings or ``NO_DATA_AVAILABLE`` sentinels
+        do NOT count as real data.
+        """
+        data_markers = (
+            "# Board Constituents:",
+            "# Board List:",
+            "# Board Index History:",
+            "# Sector Fund Flow",
+            "# Board Trend Proxy:",       # pywencai index-trend output
+            "# Source: 同花顺",           # pywencai attribution line
+        )
+        messages = scan_result.get("messages", [])
+        for msg in messages:
+            content = getattr(msg, "content", "")
+            if isinstance(content, str):
+                if any(marker in content for marker in data_markers):
+                    return True
+        return False
+
+    @staticmethod
+    def _safe_board_dir(board_name: str) -> str:
+        """Make a board name safe for use as a filesystem directory component.
+
+        Unlike ``safe_ticker_component`` (ASCII-only ticker symbols), this
+        supports Unicode board names (e.g. Chinese characters) while still
+        blocking path-traversal patterns like ``../``.
+        """
+        safe = board_name.replace("/", "_").replace("\\", "_").replace("\0", "")
+        # Prevent pure-dot names that traverse directories
+        if safe and set(safe) == {"."}:
+            safe = "unknown_board"
+        if not safe.strip():
+            safe = "unknown_board"
+        return safe[:80]
+
+    def _make_sector_state_serializable(self, result: dict) -> dict:
+        """Convert a sector scan result dict to JSON-serializable form.
+
+        Handles nested dicts, lists, and non-serializable objects by
+        coercing them to strings.
+        """
+        serializable: dict[str, Any] = {}
+        for key, value in result.items():
+            if isinstance(value, (str, int, float, bool, type(None))):
+                serializable[key] = value
+            elif isinstance(value, list):
+                clean_list = []
+                for item in value:
+                    if isinstance(item, (str, int, float, bool, type(None))):
+                        clean_list.append(item)
+                    elif isinstance(item, dict):
+                        clean_list.append(self._make_sector_state_serializable(item))
+                    else:
+                        clean_list.append(str(item))
+                serializable[key] = clean_list
+            elif isinstance(value, dict):
+                serializable[key] = self._make_sector_state_serializable(value)
+            else:
+                serializable[key] = str(value)
+        return serializable
+
+    def _log_sector_state(self, board_name: str, trade_date: str,
+                          result: dict) -> None:
+        """Persist a sector scan state snapshot as JSON.
+
+        Counterpart to ``_log_state`` for single-stock runs.  Called
+        unconditionally at the end of ``sector_scan()`` — no opt-in needed.
+        """
+        board_dir = self._safe_board_dir(board_name)
+        directory = Path(self.config["results_dir"]) / board_dir / "SectorScan_logs"
+        directory.mkdir(parents=True, exist_ok=True)
+
+        log_path = directory / f"scan_state_{trade_date}.json"
+        serializable = self._make_sector_state_serializable(result)
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(serializable, f, indent=4, ensure_ascii=False)
+
+    def _extract_allocation_from_report(self, comparison_report: str) -> str:
+        """Extract the sector allocation recommendation from the comparison report.
+
+        The comparison report routinely mentions all three allocation levels
+        (超配/标配/低配) while *discussing* options, so a naive keyword scan
+        almost always returns the first-listed term.  Instead we look for the
+        *conclusion* format the agent consistently uses: a paired
+        ``中文 (English)`` such as ``低配 (Underweight)`` or ``超配 (Overweight)``,
+        which only appears in the final verdict, not in the discussion prose.
+        """
+        cn_to_en = {"超配": "Overweight", "低配": "Underweight", "标配": "Equal-weight"}
+
+        # 1. Paired "中文 (English)" — the verdict format.
+        paired = re.search(
+            r"(超配|低配|标配)\s*[（(]\s*"
+            r"(Overweight|Underweight|Equal[- ]?weight)\s*[)）]",
+            comparison_report,
+        )
+        if paired:
+            return cn_to_en[paired.group(1)]
+
+        # 2. Fallback: the explicit "配置建议" line, first term found there.
+        m = re.search(r"配置建议[^\n]*", comparison_report)
+        if m:
+            section = m.group(0)
+            for cn, en in cn_to_en.items():
+                if cn in section:
+                    return en
+
+        return "Hold"
 
     def process_signal(self, full_signal):
         """Process a signal to extract the core decision."""

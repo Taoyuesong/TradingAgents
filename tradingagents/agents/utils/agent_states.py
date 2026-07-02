@@ -103,5 +103,9 @@ class SectorScanState(MessagesState):
     ]
 
     # ── Phase 4: Cross-comparison ────────────────────────────────────
+    sector_past_context: Annotated[
+        str, "Past sector-scan reflections for this board (injected into "
+        "Phase 4 Comparison Agent prompt)"
+    ]
     comparison_report: Annotated[str, "Cross-comparison and ranking report"]
     final_recommendation: Annotated[str, "Final recommendation with ranking"]

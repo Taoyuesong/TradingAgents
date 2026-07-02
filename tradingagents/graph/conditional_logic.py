@@ -8,10 +8,12 @@ from tradingagents.agents.utils.agent_states import AgentState
 class ConditionalLogic:
     """Handles conditional logic for determining graph flow."""
 
-    def __init__(self, max_debate_rounds=1, max_risk_discuss_rounds=1):
+    def __init__(self, max_debate_rounds=1, max_risk_discuss_rounds=1,
+                 max_sector_tool_rounds=3):
         """Initialize with configuration parameters."""
         self.max_debate_rounds = max_debate_rounds
         self.max_risk_discuss_rounds = max_risk_discuss_rounds
+        self.max_sector_tool_rounds = max_sector_tool_rounds
 
     def should_continue_market(self, state: AgentState):
         """Determine if market analysis should continue."""
@@ -79,18 +81,55 @@ class ConditionalLogic:
     # SectorScanState have ``messages``), so they are typed loosely.
 
     def should_continue_sector(self, state):
-        """Sector Overview agent: continue tool loop or move to Screening?"""
+        """Sector Overview agent: continue tool loop or move to Screening?
+
+        Capped at *max_tool_rounds* (default 3) so a persistent data-source
+        outage (e.g. CDN blocking) doesn't create an infinite retry loop.
+        When the cap is hit the agent is forced to proceed with whatever
+        context it has gathered so far.
+        """
         messages = state["messages"]
         last_message = messages[-1]
-        if last_message.tool_calls:
-            return "tools_sector_overview"
-        return "Msg Clear Sector"
+
+        if not last_message.tool_calls:
+            return "Msg Clear Sector"
+
+        # Count how many AI→Tool→AI rounds we've already done.
+        # Each round produces one AIMessage with tool_calls + one ToolMessage.
+        max_rounds = getattr(self, "max_sector_tool_rounds", 3)
+        tool_rounds = 0
+        for msg in messages:
+            if hasattr(msg, "tool_calls") and msg.tool_calls:
+                tool_rounds += 1
+
+        if tool_rounds >= max_rounds:
+            # Force the agent to stop retrying and write a report from
+            # whatever partial data it has (or an error report if nothing
+            # was fetched).
+            return "Msg Clear Sector"
+
+        return "tools_sector_overview"
 
     def should_continue_screening(self, state):
-        """Screening agent: continue tool loop or end the graph?"""
+        """Screening agent: continue tool loop or end the graph?
+
+        ``MsgClear`` resets the message list via ``RemoveMessage``, so
+        the per-phase cap applies independently — we simply count all
+        AIMessage-with-tool_calls in the current state.
+        """
         messages = state["messages"]
         last_message = messages[-1]
-        if last_message.tool_calls:
-            return "tools_sector_screening"
-        # Graph ends here — Phase 3 & 4 are handled in Python orchestration.
-        return END
+
+        if not last_message.tool_calls:
+            return END
+
+        max_rounds = getattr(self, "max_sector_tool_rounds", 3)
+        tool_rounds = 0
+        for msg in messages:
+            if hasattr(msg, "tool_calls") and msg.tool_calls:
+                tool_rounds += 1
+
+        if tool_rounds >= max_rounds:
+            return END
+
+        return "tools_sector_screening"

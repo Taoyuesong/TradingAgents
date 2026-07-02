@@ -1,0 +1,37 @@
+{
+  "nodes": [
+    { "id": "Market Analyst", "type": "agent", "label": "Market\n市场分析", "position": { "x": 0, "y": 0 } },
+    { "id": "Sentiment Analyst", "type": "agent", "label": "Sentiment\n情绪分析", "position": { "x": 0, "y": 130 } },
+    { "id": "News Analyst", "type": "agent", "label": "News\n新闻分析", "position": { "x": 0, "y": 260 } },
+    { "id": "Fundamentals Analyst", "type": "agent", "label": "Fundamentals\n基本面", "position": { "x": 0, "y": 390 } },
+
+    { "id": "Bull Researcher", "type": "debate", "label": "Bull\n多头", "position": { "x": 320, "y": 60 } },
+    { "id": "Bear Researcher", "type": "debate", "label": "Bear\n空头", "position": { "x": 320, "y": 330 } },
+
+    { "id": "Research Manager", "type": "manager", "label": "Research Manager\n研究经理", "position": { "x": 560, "y": 195 } },
+
+    { "id": "Trader", "type": "trader", "label": "Trader\n交易员", "position": { "x": 800, "y": 195 } },
+
+    { "id": "Aggressive Analyst", "type": "risk", "label": "Aggressive\n激进", "position": { "x": 1040, "y": 60 } },
+    { "id": "Conservative Analyst", "type": "risk", "label": "Conservative\n保守", "position": { "x": 1040, "y": 195 } },
+    { "id": "Neutral Analyst", "type": "risk", "label": "Neutral\n中立", "position": { "x": 1040, "y": 330 } },
+
+    { "id": "Portfolio Manager", "type": "pm", "label": "Portfolio Manager\n组合经理", "position": { "x": 1280, "y": 195 } }
+  ],
+  "edges": [
+    { "id": "e-mk-soc", "source": "Market Analyst", "target": "Sentiment Analyst", "animated": false },
+    { "id": "e-soc-news", "source": "Sentiment Analyst", "target": "News Analyst", "animated": false },
+    { "id": "e-news-fund", "source": "News Analyst", "target": "Fundamentals Analyst", "animated": false },
+    { "id": "e-fund-bull", "source": "Fundamentals Analyst", "target": "Bull Researcher", "animated": false },
+    { "id": "e-fund-bear", "source": "Fundamentals Analyst", "target": "Bear Researcher", "animated": false },
+    { "id": "e-bull-rm", "source": "Bull Researcher", "target": "Research Manager", "animated": false },
+    { "id": "e-bear-rm", "source": "Bear Researcher", "target": "Research Manager", "animated": false },
+    { "id": "e-rm-tr", "source": "Research Manager", "target": "Trader", "animated": false },
+    { "id": "e-tr-agg", "source": "Trader", "target": "Aggressive Analyst", "animated": false },
+    { "id": "e-tr-con", "source": "Trader", "target": "Conservative Analyst", "animated": false },
+    { "id": "e-tr-neu", "source": "Trader", "target": "Neutral Analyst", "animated": false },
+    { "id": "e-agg-pm", "source": "Aggressive Analyst", "target": "Portfolio Manager", "animated": false },
+    { "id": "e-con-pm", "source": "Conservative Analyst", "target": "Portfolio Manager", "animated": false },
+    { "id": "e-neu-pm", "source": "Neutral Analyst", "target": "Portfolio Manager", "animated": false }
+  ]
+}

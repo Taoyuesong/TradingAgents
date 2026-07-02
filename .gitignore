@@ -221,3 +221,11 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+
+# Frontend build artifacts
+node_modules/
+web/frontend/dist/
+
+# TS build info + playwright test results
+*.tsbuildinfo
+web/frontend/test-results/

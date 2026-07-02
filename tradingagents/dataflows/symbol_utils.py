@@ -139,15 +139,18 @@ def is_yahoo_safe(symbol: str) -> bool:
 
 
 def cn_code_to_yahoo(code: str) -> str:
-    """Convert a bare 6-digit A-share code to Yahoo Finance format (``.SS`` / ``.SZ``).
+    """Convert a bare 6-digit A-share code to Yahoo Finance format.
 
-    akshare returns bare numeric codes (e.g. ``"688256"``); yfinance requires the
-    exchange suffix.  Mapping::
+    akshare returns bare numeric codes (e.g. ``"688256"``); yfinance requires
+    the exchange suffix.  Mapping::
 
-        60xxxx, 603xxx, 605xxx, 688xxx, 68xxxx → .SS (Shanghai)
-        00xxxx, 002xxx, 003xxx, 30xxxx        → .SZ (Shenzhen)
+        60xxxx, 688xxx              → .SS (Shanghai main board + STAR)
+        00xxxx, 002xxx, 003xxx, 30xxxx → .SZ (Shenzhen main board + ChiNext)
+        43xxxx, 83xxxx, 87xxxx, 88xxxx, 920xxx → .BJ (Beijing Stock Exchange)
 
-    Codes that already contain a dot (e.g. ``"000001.SZ"``) are returned unchanged.
+    Codes that already contain a dot (e.g. ``"000001.SZ"``) are returned
+    unchanged.  Non-A-share or unrecognised codes are returned upper-cased
+    so the caller can decide how to handle them.
     """
     if not isinstance(code, str) or not code.strip():
         return code
@@ -157,8 +160,14 @@ def cn_code_to_yahoo(code: str) -> str:
         return code.upper()
     # Six-digit numeric code: apply prefix-based mapping
     if code.isdigit() and len(code) == 6:
-        if code.startswith(("60", "603", "605", "688", "68")):
+        # Shanghai: 600/601/603/605 (main board) and 688 (STAR market).
+        # "60" covers all 60xxxx main-board prefixes; "688" is the STAR prefix.
+        if code.startswith(("60", "688")):
             return f"{code}.SS"
-        if code.startswith(("00", "002", "003", "30")):
+        # Shenzhen: 000/001/002/003 (main board + SME) and 300 (ChiNext).
+        if code.startswith(("00", "30")):
             return f"{code}.SZ"
+        # Beijing Stock Exchange: 43 (old NEEQ select), 83/87/88, 920 (new).
+        if code.startswith(("43", "83", "87", "88", "920")):
+            return f"{code}.BJ"
     return code.upper()

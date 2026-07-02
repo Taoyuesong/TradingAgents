@@ -48,6 +48,7 @@ from tradingagents.graph.analyst_execution import (
     sync_analyst_tracker_from_chunk,
 )
 from tradingagents.graph.trading_graph import TradingAgentsGraph
+from tradingagents.stream_events import iter_events
 
 console = Console()
 
@@ -98,7 +99,7 @@ class MessageBuffer:
         self.current_agent = None
         self.report_sections = {}
         self.selected_analysts = []
-        self._processed_message_ids = set()
+        self.processed_message_ids = set()
 
     def init_for_analysis(self, selected_analysts):
         """Initialize agent status and report sections based on selected analysts.
@@ -133,7 +134,7 @@ class MessageBuffer:
         self.current_agent = None
         self.messages.clear()
         self.tool_calls.clear()
-        self._processed_message_ids.clear()
+        self.processed_message_ids.clear()
 
     def get_completed_reports_count(self):
         """Count reports that are finalized (their finalizing agent is completed).
@@ -243,6 +244,29 @@ class MessageBuffer:
             report_parts.append(f"{self.report_sections['final_trade_decision']}")
 
         self.final_report = "\n\n".join(report_parts) if report_parts else None
+
+    def apply(self, event) -> None:
+        """Consume a ``StreamEvent`` produced by ``tradingagents.stream_events.iter_events``.
+
+        ``iter_events`` already mutated this buffer's data dicts (agent_status,
+        report_sections, processed_message_ids) directly — so this method only
+        performs the *display* side effects (deque appends, Rich re-render,
+        disk writes via the decorated ``update_report_section``).
+        """
+        etype = getattr(event, "type", None)
+        if etype == "message":
+            self.add_message(event.role, event.content)
+        elif etype == "tool_call":
+            self.add_tool_call(event.name, event.args)
+        elif etype == "report_section":
+            # Re-runs the decorated update_report_section: sets the section
+            # (idempotent — iter_events already set it) + triggers Rich
+            # current/final report rebuild + disk write.
+            self.update_report_section(event.section, event.content)
+        elif etype == "agent_status":
+            # current_agent is set here (display-only, otherwise unused).
+            self.update_agent_status(event.agent, event.status)
+        # StatsEvent / FinalEvent / ErrorEvent: no CLI display action.
 
 
 message_buffer = MessageBuffer()
@@ -813,6 +837,83 @@ def save_report_to_disk(final_state, ticker: str, save_path: Path):
     return save_path / "complete_report.md"
 
 
+def save_sector_report_to_disk(result: dict, board_name: str, trade_date: str,
+                                 save_path: Path) -> Path:
+    """Save sector scan report with subdirectory structure.
+
+    Mirrors ``save_report_to_disk`` for single-stock analysis, writing
+    each phase into its own subdirectory plus a consolidated report.
+    """
+    save_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. Sector Overview
+    overview = result.get("sector_overview_report", "")
+    if overview:
+        overview_dir = save_path / "1_sector_overview"
+        overview_dir.mkdir(exist_ok=True)
+        (overview_dir / "overview.md").write_text(overview, encoding="utf-8")
+
+    # 2. Screening
+    screening = result.get("screening_report", "")
+    if screening:
+        screening_dir = save_path / "2_screening"
+        screening_dir.mkdir(exist_ok=True)
+        (screening_dir / "screening.md").write_text(screening, encoding="utf-8")
+
+    # 3. Per-stock deep analysis
+    per_stock = result.get("per_stock_results", [])
+    if per_stock:
+        per_stock_dir = save_path / "3_per_stock"
+        per_stock_dir.mkdir(exist_ok=True)
+        for s in per_stock:
+            ticker = s.get("ticker", "unknown")
+            name = s.get("name", "")
+            fname = f"{ticker}_{name}.md" if name else f"{ticker}.md"
+            (per_stock_dir / fname).write_text(
+                s.get("thesis", s.get("final_decision", "")),
+                encoding="utf-8",
+            )
+
+    # 4. Comparison
+    comparison = result.get("comparison_report", "")
+    if comparison:
+        comparison_dir = save_path / "4_comparison"
+        comparison_dir.mkdir(exist_ok=True)
+        (comparison_dir / "comparison.md").write_text(comparison, encoding="utf-8")
+
+    # 5. Complete report
+    sections = [
+        f"# Sector Scan Report: {board_name}",
+        f"Date: {trade_date}",
+        "",
+    ]
+    if overview:
+        sections.append(f"## 1. Sector Overview\n\n{overview}")
+    shortlist = result.get("shortlist", [])
+    shortlist_names = result.get("shortlist_names", [])
+    if shortlist:
+        sl_lines = [f"## 2. Screening & Shortlist\n"]
+        for i, (tkr, nm) in enumerate(zip(shortlist, shortlist_names), start=1):
+            sl_lines.append(f"{i}. {tkr} ({nm})")
+        sections.append("\n".join(sl_lines))
+    if screening:
+        sections.append(f"\n### Screening Rationale\n{screening}")
+    if per_stock:
+        sections.append("## 3. Per-Stock Deep Analysis\n")
+        for s in per_stock:
+            sections.append(
+                f"### {s.get('ticker', '?')} ({s.get('name', '')})"
+                f" — {s.get('rating', 'n/a')}\n\n{s.get('thesis', '')}"
+            )
+    if comparison:
+        sections.append(f"## 4. Cross-Comparison & Ranking\n\n{comparison}")
+
+    (save_path / "complete_report.md").write_text(
+        "\n\n".join(sections), encoding="utf-8",
+    )
+    return save_path / "complete_report.md"
+
+
 def display_complete_report(final_state):
     """Display the complete analysis report sequentially (avoids truncation)."""
     console.print()
@@ -874,142 +975,10 @@ def display_complete_report(final_state):
             console.print(Panel(Markdown(risk["judge_decision"]), title="Portfolio Manager", border_style="blue", padding=(1, 2)))
 
 
-def update_research_team_status(status):
-    """Update status for research team members (not Trader)."""
-    research_team = ["Bull Researcher", "Bear Researcher", "Research Manager"]
-    for agent in research_team:
-        message_buffer.update_agent_status(agent, status)
-
-
-# Ordered list of analysts for status transitions
+# Ordered list of analysts — used to normalize the user's selection order.
+# Agent-name / report-key maps and status-transition logic now live in
+# tradingagents.stream_events (shared with the web backend).
 ANALYST_ORDER = ["market", "social", "news", "fundamentals"]
-ANALYST_AGENT_NAMES = {
-    "market": "Market Analyst",
-    "social": "Sentiment Analyst",
-    "news": "News Analyst",
-    "fundamentals": "Fundamentals Analyst",
-}
-ANALYST_REPORT_MAP = {
-    "market": "market_report",
-    "social": "sentiment_report",
-    "news": "news_report",
-    "fundamentals": "fundamentals_report",
-}
-
-
-def update_analyst_statuses(message_buffer, chunk, wall_time_tracker=None):
-    """Update analyst statuses based on accumulated report state.
-
-    Logic:
-    - Store new report content from the current chunk if present
-    - Check accumulated report_sections (not just current chunk) for status
-    - Analysts with reports = completed
-    - First analyst without report = in_progress
-    - Remaining analysts without reports = pending
-    - When all analysts done, set Bull Researcher to in_progress
-    """
-    selected = message_buffer.selected_analysts
-    found_active = False
-
-    if wall_time_tracker is not None:
-        sync_analyst_tracker_from_chunk(wall_time_tracker, chunk)
-
-    for analyst_key in ANALYST_ORDER:
-        if analyst_key not in selected:
-            continue
-
-        agent_name = ANALYST_AGENT_NAMES[analyst_key]
-        report_key = ANALYST_REPORT_MAP[analyst_key]
-
-        # Capture new report content from current chunk
-        if chunk.get(report_key):
-            message_buffer.update_report_section(report_key, chunk[report_key])
-
-        # Determine status from accumulated sections, not just current chunk
-        has_report = bool(message_buffer.report_sections.get(report_key))
-
-        if has_report:
-            message_buffer.update_agent_status(agent_name, "completed")
-        elif not found_active:
-            message_buffer.update_agent_status(agent_name, "in_progress")
-            found_active = True
-        else:
-            message_buffer.update_agent_status(agent_name, "pending")
-
-    # When all analysts complete, transition research team to in_progress
-    if (
-        not found_active
-        and selected
-        and message_buffer.agent_status.get("Bull Researcher") == "pending"
-    ):
-        message_buffer.update_agent_status("Bull Researcher", "in_progress")
-
-def extract_content_string(content):
-    """Extract string content from various message formats.
-    Returns None if no meaningful text content is found.
-    """
-    import ast
-
-    def is_empty(val):
-        """Check if value is empty using Python's truthiness."""
-        if val is None or val == '':
-            return True
-        if isinstance(val, str):
-            s = val.strip()
-            if not s:
-                return True
-            try:
-                return not bool(ast.literal_eval(s))
-            except (ValueError, SyntaxError):
-                return False  # Can't parse = real text
-        return not bool(val)
-
-    if is_empty(content):
-        return None
-
-    if isinstance(content, str):
-        return content.strip()
-
-    if isinstance(content, dict):
-        text = content.get('text', '')
-        return text.strip() if not is_empty(text) else None
-
-    if isinstance(content, list):
-        text_parts = [
-            item.get('text', '').strip() if isinstance(item, dict) and item.get('type') == 'text'
-            else (item.strip() if isinstance(item, str) else '')
-            for item in content
-        ]
-        result = ' '.join(t for t in text_parts if t and not is_empty(t))
-        return result if result else None
-
-    return str(content).strip() if not is_empty(content) else None
-
-
-def classify_message_type(message) -> tuple[str, str | None]:
-    """Classify LangChain message into display type and extract content.
-
-    Returns:
-        (type, content) - type is one of: User, Agent, Data, Control
-                        - content is extracted string or None
-    """
-    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-
-    content = extract_content_string(getattr(message, 'content', None))
-
-    if isinstance(message, HumanMessage):
-        if content and content.strip() == "Continue":
-            return ("Control", content)
-        return ("User", content)
-
-    if isinstance(message, ToolMessage):
-        return ("Data", content)
-
-    if isinstance(message, AIMessage):
-        return ("Agent", content)
-
-    # Fallback for unknown types
-    return ("System", content)
 
 
 def format_tool_args(args, max_length=80) -> str:
@@ -1161,104 +1130,41 @@ def run_analysis(checkpoint: bool = False):
         # (LLM tracking is handled separately via LLM constructor)
         args = graph.propagator.get_graph_args(callbacks=[stats_handler])
 
+        # Pre-flight: abort before the LLM pipeline if a selected hard-data
+        # analyst (market/fundamentals) has no data — no point debating on
+        # hollow reports.
+        if selections["asset_type"] == "stock":
+            try:
+                graph.preflight_data_check(
+                    selections["ticker"], selections["analysis_date"],
+                    tuple(selected_analyst_keys),
+                )
+            except Exception as exc:
+                console.print()
+                console.print(Panel(
+                    f"[bold red]数据预检失败，已中止分析[/bold red]\n\n"
+                    f"选中的市场/基本面分析无法获取 {selections['ticker']} 的数据。\n\n"
+                    f"[dim]{exc}[/dim]\n\n"
+                    f"可能的原因：数据源不可达 / 该标的无此数据 / 网络问题。\n"
+                    f"建议：检查网络后重试，或取消勾选失败的分析师。",
+                    title="Pre-flight Data Check", border_style="red", padding=(1, 2),
+                ))
+                return
+
         # Stream the analysis
         trace = []
         for chunk in graph.graph.stream(init_agent_state, **args):
-            # Process all messages in chunk, deduplicating by message ID
-            for message in chunk.get("messages", []):
-                msg_id = getattr(message, "id", None)
-                if msg_id is not None:
-                    if msg_id in message_buffer._processed_message_ids:
-                        continue
-                    message_buffer._processed_message_ids.add(msg_id)
+            # Wall-time tracking is CLI-specific; sync per chunk independently
+            # of the shared event extraction.
+            if analyst_wall_time_tracker is not None:
+                sync_analyst_tracker_from_chunk(analyst_wall_time_tracker, chunk)
 
-                msg_type, content = classify_message_type(message)
-                if content and content.strip():
-                    message_buffer.add_message(msg_type, content)
-
-                if hasattr(message, "tool_calls") and message.tool_calls:
-                    for tool_call in message.tool_calls:
-                        if isinstance(tool_call, dict):
-                            message_buffer.add_tool_call(tool_call["name"], tool_call["args"])
-                        else:
-                            message_buffer.add_tool_call(tool_call.name, tool_call.args)
-
-            # Update analyst statuses based on report state (runs on every chunk)
-            update_analyst_statuses(
-                message_buffer,
-                chunk,
-                wall_time_tracker=analyst_wall_time_tracker,
-            )
-
-            # Research Team - Handle Investment Debate State
-            if chunk.get("investment_debate_state"):
-                debate_state = chunk["investment_debate_state"]
-                bull_hist = debate_state.get("bull_history", "").strip()
-                bear_hist = debate_state.get("bear_history", "").strip()
-                judge = debate_state.get("judge_decision", "").strip()
-
-                # Only update status when there's actual content
-                if bull_hist or bear_hist:
-                    update_research_team_status("in_progress")
-                if bull_hist:
-                    message_buffer.update_report_section(
-                        "investment_plan", f"### Bull Researcher Analysis\n{bull_hist}"
-                    )
-                if bear_hist:
-                    message_buffer.update_report_section(
-                        "investment_plan", f"### Bear Researcher Analysis\n{bear_hist}"
-                    )
-                if judge:
-                    message_buffer.update_report_section(
-                        "investment_plan", f"### Research Manager Decision\n{judge}"
-                    )
-                    update_research_team_status("completed")
-                    message_buffer.update_agent_status("Trader", "in_progress")
-
-            # Trading Team
-            if chunk.get("trader_investment_plan"):
-                message_buffer.update_report_section(
-                    "trader_investment_plan", chunk["trader_investment_plan"]
-                )
-                if message_buffer.agent_status.get("Trader") != "completed":
-                    message_buffer.update_agent_status("Trader", "completed")
-                    message_buffer.update_agent_status("Aggressive Analyst", "in_progress")
-
-            # Risk Management Team - Handle Risk Debate State
-            if chunk.get("risk_debate_state"):
-                risk_state = chunk["risk_debate_state"]
-                agg_hist = risk_state.get("aggressive_history", "").strip()
-                con_hist = risk_state.get("conservative_history", "").strip()
-                neu_hist = risk_state.get("neutral_history", "").strip()
-                judge = risk_state.get("judge_decision", "").strip()
-
-                if agg_hist:
-                    if message_buffer.agent_status.get("Aggressive Analyst") != "completed":
-                        message_buffer.update_agent_status("Aggressive Analyst", "in_progress")
-                    message_buffer.update_report_section(
-                        "final_trade_decision", f"### Aggressive Analyst Analysis\n{agg_hist}"
-                    )
-                if con_hist:
-                    if message_buffer.agent_status.get("Conservative Analyst") != "completed":
-                        message_buffer.update_agent_status("Conservative Analyst", "in_progress")
-                    message_buffer.update_report_section(
-                        "final_trade_decision", f"### Conservative Analyst Analysis\n{con_hist}"
-                    )
-                if neu_hist:
-                    if message_buffer.agent_status.get("Neutral Analyst") != "completed":
-                        message_buffer.update_agent_status("Neutral Analyst", "in_progress")
-                    message_buffer.update_report_section(
-                        "final_trade_decision", f"### Neutral Analyst Analysis\n{neu_hist}"
-                    )
-                if judge and message_buffer.agent_status.get("Portfolio Manager") != "completed":
-                    message_buffer.update_agent_status("Portfolio Manager", "in_progress")
-                    message_buffer.update_report_section(
-                        "final_trade_decision", f"### Portfolio Manager Decision\n{judge}"
-                    )
-                    message_buffer.update_agent_status("Aggressive Analyst", "completed")
-                    message_buffer.update_agent_status("Conservative Analyst", "completed")
-                    message_buffer.update_agent_status("Neutral Analyst", "completed")
-                    message_buffer.update_agent_status("Portfolio Manager", "completed")
+            # Shared chunk→event extraction (also used by the web backend).
+            # iter_events mutates message_buffer's data dicts directly; apply()
+            # performs the CLI-only display side effects (deque appends, Rich
+            # re-render, disk writes).
+            for event in iter_events(chunk, message_buffer):
+                message_buffer.apply(event)
 
             # Update the display
             update_display(layout, stats_handler=stats_handler, start_time=start_time)
@@ -1413,14 +1319,32 @@ def sector_scan(
         f"[bold green]Scanning {board} ({region_label})...[/bold green]"
     ) as status:
         status.update("[bold green]Phase 1: Fetching board data...[/bold green]")
-        result = graph.sector_scan(
-            board_name=board,
-            trade_date=trade_date,
-            region=region,
-            classification=classification,
-            top_n=top,
-            run_deep=deep,
-        )
+        try:
+            result = graph.sector_scan(
+                board_name=board,
+                trade_date=trade_date,
+                region=region,
+                classification=classification,
+                top_n=top,
+                run_deep=deep,
+            )
+        except Exception as exc:
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold red]板块扫描失败[/bold red]\n\n"
+                    f"无法获取 '{board}' 的板块数据。\n\n"
+                    f"[dim]{exc}[/dim]\n\n"
+                    f"可能的原因：\n"
+                    f"  • 数据源不可达（网络问题 / CDN 拦截）\n"
+                    f"  • 板块名称不存在于 {cls_label} 分类中\n"
+                    f"  • 尝试使用 '-c concept' 切换到概念板块",
+                    title="Error",
+                    border_style="red",
+                    padding=(1, 2),
+                )
+            )
+            raise typer.Exit(code=1)
 
     # ── Display results ──────────────────────────────────────────────
     console.print()
@@ -1472,28 +1396,21 @@ def sector_scan(
             console.print(Markdown(comparison[:3000]))
 
     # ── Save to file ────────────────────────────────────────────────
+    # Determine save path: explicit --output, or auto-save to results dir
     if output:
         out_path = Path(output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        sections = [
-            f"# Sector Scan Report: {board}",
-            f"Date: {trade_date} | Region: {region_label} | Type: {cls_label}",
-            "",
-            f"## Sector Overview\n\n{overview}",
-            f"## Screening Report\n\n{screening}",
-        ]
-        if deep and result.get("per_stock_results"):
-            sections.append("## Per-Stock Deep Analysis\n")
-            for s in result["per_stock_results"]:
-                sections.append(
-                    f"### {s['ticker']} ({s.get('name', '')}) — {s.get('rating', 'n/a')}\n\n"
-                    f"{s.get('thesis', '')}\n"
-                )
-            comp = result.get("comparison_report", "")
-            sections.append(f"## Cross-Comparison & Ranking\n\n{comp}")
+    else:
+        # Auto-save when deep mode produced a full report
+        safe_name = board.replace("/", "_").replace("\\", "_")[:60]
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = Path(config["results_dir"]) / safe_name / "reports" / ts
 
-        out_path.write_text("\n\n".join(sections), encoding="utf-8")
+    try:
+        report_file = save_sector_report_to_disk(result, board, trade_date, out_path)
         console.print(f"\n[green]✓ Report saved to:[/green] {out_path.resolve()}")
+        console.print(f"  [dim]Complete report:[/dim] {report_file.name}")
+    except Exception as e:
+        console.print(f"[red]Error saving report: {e}[/red]")
 
 
 if __name__ == "__main__":

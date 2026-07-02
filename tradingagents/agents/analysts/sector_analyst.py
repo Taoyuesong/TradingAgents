@@ -57,7 +57,10 @@ def create_sector_analyst(llm):
             "报告末尾附一份 Markdown 表格，列出 TOP 10 成分股及其关键指标"
             "（代码、名称、最新价、涨跌幅、市值、PE）。\n\n"
             "先调用 get_board_components 获取成分股列表和数据，"
-            "如需查看可用的板块全列表可调用 get_board_list。"
+            "如需查看可用的板块全列表可调用 get_board_list。\n\n"
+            "重要：如果工具调用返回错误（网络不可达、板块名不存在等），"
+            "换一个参数尝试。但如果连续失败，不要反复重试——直接输出"
+            "'数据源不可用'并附上错误摘要。"
             + get_language_instruction()
         )
 
@@ -178,6 +181,7 @@ def create_comparison_analyst(llm):
         board_name = state["sector_of_interest"]
         region = state.get("region", "CN")
         per_stock = state.get("per_stock_results", [])
+        past_context = state.get("sector_past_context", "")
 
         if not per_stock:
             return {
@@ -200,9 +204,19 @@ def create_comparison_analyst(llm):
                 f"**分析摘要**: {thesis}\n"
             )
 
+        # Prepend past sector scan reflections when available
+        past_block = ""
+        if past_context:
+            past_block = (
+                f"## 历史板块扫描复盘\n{past_context}\n\n"
+                f"以上是过去对'{board_name}'板块的扫描复盘。"
+                f"请借鉴这些经验教训来完善本次横向对比。\n\n"
+            )
+
         prompt = (
             f"你是一位组合策略师。以下是同一板块'{board_name}'内多支股票的"
             f"深度分析结果，请进行横向对比。\n\n"
+            + past_block
             + "\n".join(stock_summaries)
             + f"\n\n任务：\n"
             "1. 生成一个 Markdown 横向对比表，至少包含以下维度：\n"

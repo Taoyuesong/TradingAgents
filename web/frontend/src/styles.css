@@ -1,0 +1,40 @@
+:root {
+  --bg: #0f1115;
+  --bg-elev: #181b22;
+  --bg-elev2: #1f232c;
+  --border: #2a2f3a;
+  --text: #e6e8eb;
+  --text-dim: #8b94a3;
+  --accent: #4ea1ff;
+  --green: #4caf50;
+  --amber: #f5a623;
+  --red: #e5534b;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+}
+
+a { color: var(--accent); text-decoration: none; }
+button { font-family: inherit; }
+
+.app-shell { display: flex; flex-direction: column; height: 100vh; }
+.app-header {
+  display: flex; align-items: center; gap: 16px;
+  padding: 0 20px; height: 52px; flex: 0 0 52px;
+  background: var(--bg-elev); border-bottom: 1px solid var(--border);
+}
+.app-header .brand { font-weight: 700; font-size: 15px; }
+.app-header .brand .dim { color: var(--text-dim); font-weight: 400; }
+.app-header nav { display: flex; gap: 4px; margin-left: auto; }
+.app-header nav a {
+  padding: 6px 12px; border-radius: 6px; color: var(--text-dim); font-size: 13px;
+}
+.app-header nav a.router-link-active { background: var(--bg-elev2); color: var(--text); }
+.app-main { flex: 1; min-height: 0; overflow: auto; }

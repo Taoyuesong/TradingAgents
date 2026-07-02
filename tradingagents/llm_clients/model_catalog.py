@@ -214,3 +214,37 @@ def get_known_models() -> dict[str, list[str]]:
         )
         for provider, mode_options in MODEL_OPTIONS.items()
     }
+
+
+# Rough per-model pricing (USD per 1M tokens, in/out). Used only for the
+# live cost estimate in the web UI — NOT for billing. Sourced from each
+# provider's public pricing page; prices drift, so treat as approximate.
+# Models not listed default to None (cost hidden rather than mis-reported).
+PRICING: dict[str, tuple[float, float]] = {
+    # DeepSeek
+    "deepseek-v4-pro": (2.0, 8.0),
+    "deepseek-v4-flash": (0.5, 2.0),
+    # OpenAI
+    "gpt-5.5": (5.0, 15.0),
+    "gpt-5.4": (3.0, 10.0),
+    "gpt-5.4-mini": (0.5, 2.0),
+    # Anthropic
+    "claude-opus-4-8": (15.0, 75.0),
+    "claude-sonnet-5": (3.0, 15.0),
+    "claude-haiku-4-5-20251001": (0.8, 4.0),
+    # Google
+    "gemini-3.1-pro": (1.25, 5.0),
+    "gemini-3.1-flash": (0.15, 0.6),
+    # GLM (Z.AI)
+    "glm-5.2": (0.8, 2.0),
+    "glm-5-turbo": (0.1, 0.4),
+    # Qwen
+    "qwen3.7-max": (1.6, 6.4),
+    "qwen3.7-plus": (0.4, 1.2),
+}
+
+
+def get_pricing(model: str) -> tuple[float, float] | None:
+    """Return ``(in_per_1m, out_per_1m)`` USD pricing for *model*, or None."""
+    return PRICING.get(model)
+
