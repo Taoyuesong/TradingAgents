@@ -58,3 +58,29 @@ def test_preflight_does_not_gate_soft_analysts():
     g = TradingAgentsGraph(selected_analysts=("news", "social"), debug=False, config=DEFAULT_CONFIG)
     # No hard-data analyst selected → no probe → no raise, even for a fake ticker.
     g.preflight_data_check("ZZZZZ_FAKE3", "2024-05-10")  # must not raise
+
+
+def test_preflight_fundamentals_failure_is_non_fatal():
+    """Fundamentals data being unavailable must NOT abort — only market
+    (price) is a hard requirement.  A fundamentals-only run with no data
+    should pass the gate (the analyst will report limited data)."""
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+    g = TradingAgentsGraph(selected_analysts=("fundamentals",), debug=False, config=DEFAULT_CONFIG)
+    # Fake ticker: fundamentals probe fails, but no market selected → no abort.
+    g.preflight_data_check("ZZZZZ_FAKE4", "2024-05-10")  # must not raise
+
+
+def test_pywencai_fundamentals_cn_only():
+    """pywencai fundamentals fallback: returns data for CN, raises for non-CN."""
+    from tradingagents.dataflows.pywencai_sector import get_fundamentals_pywencai
+    from tradingagents.dataflows.errors import NoMarketDataError
+    # CN bare code → returns a report (network-dependent; skip if unreachable)
+    try:
+        r = get_fundamentals_pywencai("600519", "2024-05-10")
+        assert "Fundamentals" in r
+    except NoMarketDataError:
+        pytest.skip("pywencai unreachable in this environment")
+    # US ticker → NoMarketDataError (pywencai is CN-only; yfinance handles US)
+    with pytest.raises(NoMarketDataError):
+        get_fundamentals_pywencai("NVDA", "2024-05-10")
+

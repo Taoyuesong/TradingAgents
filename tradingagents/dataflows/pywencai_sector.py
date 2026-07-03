@@ -411,3 +411,83 @@ def _find_col(df: pd.DataFrame, prefix: str) -> str | None:
         if col.startswith(prefix):
             return col
     return None
+
+
+# --- Single-stock fundamentals (CN fallback when yfinance is sparse) --------
+
+
+def get_fundamentals_pywencai(
+    ticker: str,
+    curr_date: str | None = None,
+    **kwargs,  # absorb extra params from route_to_vendor
+) -> str:
+    """Fetch single-stock fundamental metrics for a CN A-share via i问财.
+
+    A fallback for ``get_fundamentals`` when yfinance returns no fundamentals
+    for A-shares (common in flaky-network environments).  pywencai queries
+    同花顺 (10jqka.com.cn), independent of the eastmoney CDN.
+
+    Only supports CN 6-digit codes (bare or with ``.SS``/``.SZ``/``.BJ``
+    suffixes); raises :class:`NoMarketDataError` for non-CN tickers so the
+    vendor chain can decide what to do.
+    """
+    # Strip Yahoo exchange suffix → bare 6-digit CN code.
+    code = ticker.split(".")[0] if "." in ticker else ticker
+    if not (isinstance(code, str) and code.isdigit() and len(code) == 6):
+        raise NoMarketDataError(
+            ticker,
+            canonical=ticker,
+            detail=(
+                f"pywencai fundamentals only supports CN A-shares (6-digit "
+                f"codes), got '{ticker}'."
+            ),
+        )
+
+    query = (
+        f"{code} 股票简称 最新价 市盈率 市净率 总市值 流通市值 "
+        f"净资产收益率 毛利率 营业收入 同花顺行业"
+    )
+    try:
+        result = _wencai_query(query, query_type="stock")
+        df = _extract_df(result)
+        if df is None or df.empty:
+            raise NoMarketDataError(
+                ticker,
+                canonical=ticker,
+                detail=f"pywencai returned no fundamentals for '{ticker}'.",
+            )
+
+        # pywencai columns are Chinese + may include date-suffixed variants;
+        # keep the most informative ones, fall back to the raw frame.
+        preferred = [
+            "股票代码", "股票简称", "最新价", "市盈率", "市净率",
+            "总市值", "流通市值", "净资产收益率", "毛利率", "营业收入",
+            "所属同花顺行业",
+        ]
+        cols: dict[str, str] = {}
+        for cn in preferred:
+            c = _find_col(df, cn)
+            if c:
+                cols[c] = cn
+        display = df[list(cols.keys())].copy() if cols else df
+        if cols:
+            display.columns = list(cols.values())
+
+        lines = [
+            f"# Fundamentals for {ticker}",
+            f"# Source: 同花顺 i问财 (pywencai) — CN A-share fallback",
+            f"# {len(df)} row(s) returned",
+            "",
+            display.head(5).to_string(index=False),
+        ]
+        return "\n".join(lines)
+
+    except NoMarketDataError:
+        raise
+    except VendorNotConfiguredError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "pywencai get_fundamentals('%s') failed: %s", ticker, exc,
+        )
+        raise

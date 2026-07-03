@@ -253,13 +253,14 @@ class TradingAgentsGraph:
         selected_analysts: tuple[str, ...] | None = None,
     ) -> None:
         """Probe each selected hard-data analyst's primary data source BEFORE
-        the LLM pipeline runs.  Raises :class:`NoMarketDataError` if a
-        selected ``market`` / ``fundamentals`` analyst would receive no data
-        at all — aborting honestly rather than letting downstream agents
-        debate/decide on hollow, hallucinated reports.
+        the LLM pipeline runs.
 
-        Only the hard-data analysts (market, fundamentals) are gated.  News
-        and social are soft data: an empty feed shouldn't abort the whole run.
+        **Market (price/OHLCV) data is essential** — if it's unavailable the
+        run aborts (no basis for any technical/market analysis).  Fundamentals
+        is non-fatal: if both yfinance and the pywencai fallback come up empty,
+        the fundamentals analyst writes a "data limited" report and the rest
+        of the pipeline (market, sentiment, news, debate) still produces a
+        grounded analysis.  News/social are soft data and never gated.
         """
         from tradingagents.dataflows.errors import NoMarketDataError
         from tradingagents.dataflows.interface import route_to_vendor
@@ -268,38 +269,43 @@ class TradingAgentsGraph:
         start = (datetime.strptime(str(trade_date), "%Y-%m-%d")
                  - timedelta(days=30)).strftime("%Y-%m-%d")
 
-        # (analyst_key, callable probe) — only the hard-data analysts.
-        probes: dict[str, Any] = {}
-        if "market" in analysts:
-            probes["market"] = lambda: route_to_vendor(
-                "get_stock_data", ticker, start, str(trade_date))
-        if "fundamentals" in analysts:
-            probes["fundamentals"] = lambda: route_to_vendor(
-                "get_fundamentals", ticker, str(trade_date))
-
-        failed: list[str] = []
-        for key, probe in probes.items():
+        def _probe(key: str, fn: Any) -> bool:
+            """Return True if the probe got real data, False if no data."""
             try:
-                result = probe() or ""
+                result = fn() or ""
             except Exception as exc:
                 logger.warning("preflight %s probe raised for %s: %s", key, ticker, exc)
-                failed.append(key)
-                continue
+                return False
             if not result.strip() or "NO_DATA_AVAILABLE" in result:
-                failed.append(key)
+                return False
+            return True
 
-        if failed:
-            raise NoMarketDataError(
-                ticker,
-                canonical=ticker,
-                detail=(
-                    f"Selected analyst(s) {failed} could not obtain any data "
-                    f"for '{ticker}' on {trade_date}. Aborting before analysis "
-                    f"to avoid producing a baseless decision. Check the data "
-                    f"source / network and retry, or deselect the failing "
-                    f"analyst(s)."
-                ),
-            )
+        # Market data is a hard requirement.
+        if "market" in analysts:
+            if not _probe("market", lambda: route_to_vendor(
+                "get_stock_data", ticker, start, str(trade_date)
+            )):
+                raise NoMarketDataError(
+                    ticker,
+                    canonical=ticker,
+                    detail=(
+                        f"Market (price/OHLCV) data could not be obtained for "
+                        f"'{ticker}' on {trade_date}. Aborting before analysis "
+                        f"— without price data there is no basis for analysis. "
+                        f"Check the data source / network and retry."
+                    ),
+                )
+
+        # Fundamentals is non-fatal: warn and continue if it comes up empty.
+        if "fundamentals" in analysts:
+            if not _probe("fundamentals", lambda: route_to_vendor(
+                "get_fundamentals", ticker, str(trade_date)
+            )):
+                logger.warning(
+                    "preflight: fundamentals data unavailable for %s; "
+                    "continuing — fundamentals analyst will report limited data.",
+                    ticker,
+                )
 
     def _fetch_returns(
         self, ticker: str, trade_date: str, holding_days: int = 5,

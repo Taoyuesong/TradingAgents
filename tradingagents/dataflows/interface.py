@@ -28,6 +28,7 @@ from .pywencai_sector import (
     get_board_fund_flow_pywencai,
     get_board_index_trend_pywencai,
     get_board_list_pywencai,
+    get_fundamentals_pywencai,
 )
 from .fred import get_macro_data as get_fred_macro_data
 from .polymarket import get_prediction_markets as get_polymarket_prediction_markets
@@ -128,6 +129,7 @@ VENDOR_METHODS = {
     "get_fundamentals": {
         "alpha_vantage": get_alpha_vantage_fundamentals,
         "yfinance": get_yfinance_fundamentals,
+        "pywencai": get_fundamentals_pywencai,
     },
     "get_balance_sheet": {
         "alpha_vantage": get_alpha_vantage_balance_sheet,
